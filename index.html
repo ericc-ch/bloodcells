@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bloodcells</title>
+    <meta
+      name="description"
+      content="Bloodcells — a sparse, JavaScript-formula spreadsheet built on Blood WebAssembly and blood-web v4 with zero React."
+    />
+    <meta property="og:title" content="Bloodcells" />
+    <meta
+      property="og:description"
+      content="A sparse, JavaScript-formula spreadsheet built on Blood WebAssembly and blood-web v4 with zero React."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div
+      id="app"
+      data-bw-island="bloodcells"
+      data-bw-src="/bloodcells.wasm"
+      data-bw-feat="motion,net"
+    ></div>
+    <script type="module" src="/src/main.ts"></script>
+    <script type="module" src="/bloodcells-engine.js"></script>
+    <script type="module" src="/vendor/blood-boot.min.js"></script>
+  </body>
+</html>

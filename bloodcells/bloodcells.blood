@@ -1,0 +1,565 @@
+/// Bloodcells — blood-web v4 WASM shell + command bus for the sparse JS-formula spreadsheet.
+///
+/// Renders the chrome (header, menus, toolbar, formula bar, sheet tabs, status summary, and share
+/// dialog) inside a freestanding `wasm32-unknown-unknown` island and communicates with the sparse
+/// JavaScript DAG engine through `Cmds.canvas2d` (`OP_CMD_CAP`).
+namespace bloodcells
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct SheetTab {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State {
+    pub doc_name: str = "q4_saas_metrics.csv"
+    pub row_label: str = "10 rows"
+    pub active_cell: str = "E2"
+    pub formula: str = "cell(\"B2\") * cell(\"C2\") * (1 - cell(\"D2\"))"
+    pub formula_meta: str = "deps: B2, C2, D2  |  0.04 ms"
+    pub formula_is_error: bool = false
+    pub status_text: str = "sum $57,538.20   avg $5,753.82   count 10"
+    pub status_is_error: bool = false
+    pub active_tab: str = "Q4_Metrics"
+    pub tabs: Vec<SheetTab> = []
+    pub menu_open: str = ""
+    pub share_open: bool = false
+    pub share_copied: bool = false
+    pub zoom_pct: str = "100%"
+    pub is_bold: bool = false
+    pub is_italic: bool = false
+    pub align: str = "left"
+    pub can_undo: bool = false
+    pub can_redo: bool = false
+    pub mode: str = "main"
+    pub editing_formula: bool = false
+    pub toast: str = ""
+    pub sync_buf: str = ""
+}
+
+pub enum Msg {
+    Noop
+    ToggleMenu(str)
+    CloseMenu
+    Action(str)
+    SelectTab(str)
+    AddTab
+    FormulaInput(str)
+    FormulaKey(str)
+    FormulaFocus
+    FormulaBlur
+    ToggleShare
+    CopyShare
+    CloseShare
+    SyncFromEngine(str)
+    DismissToast
+}
+
+pub fn init(move _p: web.Empty) -> State {
+    State {
+        doc_name: "q4_saas_metrics.csv",
+        row_label: "10 rows",
+        active_cell: "E2",
+        formula: "cell(\"B2\") * cell(\"C2\") * (1 - cell(\"D2\"))",
+        formula_meta: "deps: B2, C2, D2  |  0.04 ms",
+        formula_is_error: false,
+        status_text: "sum $57,538.20   avg $5,753.82   count 10",
+        status_is_error: false,
+        active_tab: "Q4_Metrics",
+        tabs: [
+            SheetTab { id: "Q4_Metrics", name: "Q4_Metrics" },
+            SheetTab { id: "Cohorts", name: "Cohorts" },
+            SheetTab { id: "Raw_Import", name: "Raw_Import" },
+        ],
+        menu_open: "",
+        share_open: false,
+        share_copied: false,
+        zoom_pct: "100%",
+        is_bold: false,
+        is_italic: false,
+        align: "left",
+        can_undo: false,
+        can_redo: false,
+        mode: "main",
+        editing_formula: false,
+        toast: "",
+        sync_buf: "",
+    }
+}
+
+priv fn emit(mut c: web.Cmds<Msg>, payload: str) {
+    c.canvas2d("#bc-grid-host", std.bytes.of_str(payload))
+}
+
+pub fn on_mount(mut _s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
+    emit(mut c, "init")
+}
+
+priv fn parse_tabs(csv: str) -> Vec<SheetTab> {
+    let out: Vec<SheetTab> = []
+    if csv.is_empty() { return move out }
+    let parts = csv.split(",")
+    for p in parts {
+        let name = p.trim()
+        if !name.is_empty() {
+            out.push(SheetTab { id: name.clone(), name })
+        }
+    }
+    move out
+}
+
+priv fn apply_sync(mut s: State, payload: str) {
+    // Unit-separator (\x1f) delimited sync frame from sparse JS DAG engine:
+    // 0 doc_name, 1 row_label, 2 active_cell, 3 formula, 4 formula_meta, 5 formula_is_error,
+    // 6 status_text, 7 status_is_error, 8 active_tab, 9 tabs csv, 10 zoom_pct,
+    // 11 is_bold, 12 is_italic, 13 align, 14 can_undo, 15 can_redo, 16 mode, 17 toast
+    let parts = payload.split("\x1f")
+    if parts.len() < 10u64 { return }
+    s.doc_name = parts[0].clone()
+    s.row_label = parts[1].clone()
+    s.active_cell = parts[2].clone()
+    if !s.editing_formula {
+        s.formula = parts[3].clone()
+    }
+    s.formula_meta = parts[4].clone()
+    s.formula_is_error = parts[5] == "1"
+    s.status_text = parts[6].clone()
+    s.status_is_error = parts[7] == "1"
+    s.active_tab = parts[8].clone()
+    let parsed_tabs = parse_tabs(parts[9])
+    if parsed_tabs.len() > 0u64 {
+        s.tabs = move parsed_tabs
+    }
+    if parts.len() > 10u64 && !parts[10].is_empty() { s.zoom_pct = parts[10].clone() }
+    if parts.len() > 11u64 { s.is_bold = parts[11] == "1" }
+    if parts.len() > 12u64 { s.is_italic = parts[12] == "1" }
+    if parts.len() > 13u64 && !parts[13].is_empty() { s.align = parts[13].clone() }
+    if parts.len() > 14u64 { s.can_undo = parts[14] == "1" }
+    if parts.len() > 15u64 { s.can_redo = parts[15] == "1" }
+    if parts.len() > 16u64 && !parts[16].is_empty() { s.mode = parts[16].clone() }
+    if parts.len() > 17u64 { s.toast = parts[17].clone() }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Noop => {},
+        .ToggleMenu(name) => {
+            if s.menu_open == name {
+                s.menu_open = ""
+            } else {
+                s.menu_open = move name
+            }
+            s.share_open = false
+        },
+        .CloseMenu => {
+            s.menu_open = ""
+        },
+        .Action(act) => {
+            s.menu_open = ""
+            if act == "zoom-cycle" {
+                let next = if s.zoom_pct == "100%" {
+                    "115%"
+                } else if s.zoom_pct == "115%" {
+                    "125%"
+                } else if s.zoom_pct == "125%" {
+                    "85%"
+                } else {
+                    "100%"
+                }
+                s.zoom_pct = next
+                emit(mut c, "zoom:${s.zoom_pct}")
+            } else if act == "bold" {
+                s.is_bold = !s.is_bold
+                emit(mut c, "format:bold")
+            } else if act == "italic" {
+                s.is_italic = !s.is_italic
+                emit(mut c, "format:italic")
+            } else if act == "align-left" || act == "align-center" || act == "align-right" {
+                s.align = if act == "align-left" { "left" } else if act == "align-center" { "center" } else { "right" }
+                emit(mut c, "action:${act}")
+            } else {
+                emit(mut c, "action:${act}")
+            }
+        },
+        .SelectTab(name) => {
+            s.menu_open = ""
+            s.active_tab = name.clone()
+            emit(mut c, "tab:${name}")
+        },
+        .AddTab => {
+            s.menu_open = ""
+            emit(mut c, "action:add-sheet")
+        },
+        .FormulaInput(val) => {
+            s.formula = val.clone()
+            emit(mut c, "formula-preview:${val}")
+        },
+        .FormulaKey(key) => {
+            if key == "Enter" {
+                s.editing_formula = false
+                emit(mut c, "formula-commit:${s.formula}")
+            } else if key == "Escape" {
+                s.editing_formula = false
+                emit(mut c, "formula-cancel")
+            }
+        },
+        .FormulaFocus => {
+            s.editing_formula = true
+            s.menu_open = ""
+        },
+        .FormulaBlur => {
+            s.editing_formula = false
+        },
+        .ToggleShare => {
+            s.menu_open = ""
+            s.share_open = !s.share_open
+            s.share_copied = false
+        },
+        .CopyShare => {
+            s.share_copied = true
+            emit(mut c, "action:copy-share")
+        },
+        .CloseShare => {
+            s.share_open = false
+            s.share_copied = false
+        },
+        .SyncFromEngine(payload) => {
+            apply_sync(mut s, payload)
+        },
+        .DismissToast => {
+            s.toast = ""
+        },
+    }
+}
+
+priv fn draw_ico(cls: str, mut v: web.View<Msg>) {
+    v.leaf("span", class: cls, decorative: true)
+}
+
+priv fn menu_item(label: str, shortcut: str, act: str, mut v: web.View<Msg>) {
+    v.el("button", class: "bc-menu-item") { v =>
+        v.attr("type", "button")
+        v.on_click(.Action(act.clone()))
+        v.span(class: "bc-menu-item__label") { v => v.text(label) }
+        if !shortcut.is_empty() {
+            v.span(class: "bc-menu-item__kbd") { v => v.text(shortcut) }
+        }
+    }
+}
+
+priv fn draw_menu_btn(name: str, open: str, mut v: web.View<Msg>) {
+    let is_open = open == name
+    let cls = if is_open { "bc-menu-btn is-open" } else { "bc-menu-btn" }
+    v.div(class: "bc-menu-wrap") { v =>
+        v.el("button", class: cls) { v =>
+            v.attr("type", "button")
+            v.on_click(.ToggleMenu(name.clone()))
+            v.text(name)
+        }
+        if is_open {
+            v.div(class: "bc-menu-drop") { v =>
+                if name == "File" {
+                    menu_item("New empty sheet", "", "mode-import", mut v)
+                    menu_item("Load Q4_Metrics sample", "", "mode-main", mut v)
+                    menu_item("Load 50,000-row sample", "", "load-50k", mut v)
+                    v.leaf("div", class: "bc-menu-sep")
+                    menu_item("Import CSV / TSV…", "⌘O", "import-csv", mut v)
+                    menu_item("Export CSV", "⌘S", "export-csv", mut v)
+                } else if name == "Edit" {
+                    menu_item("Undo", "⌘Z", "undo", mut v)
+                    menu_item("Redo", "⇧⌘Z", "redo", mut v)
+                    v.leaf("div", class: "bc-menu-sep")
+                    menu_item("Copy selection (TSV)", "⌘C", "copy-tsv", mut v)
+                    menu_item("Clear cell", "Del", "clear-cell", mut v)
+                } else if name == "View" {
+                    menu_item("Main Grid (Q4_Metrics)", "", "mode-main", mut v)
+                    menu_item("Errors & Fill Handle demo", "", "mode-errors", mut v)
+                    menu_item("CSV Import empty state", "", "mode-import", mut v)
+                    v.leaf("div", class: "bc-menu-sep")
+                    menu_item("Zoom 100%", "", "zoom-100", mut v)
+                    menu_item("Zoom 115%", "", "zoom-115", mut v)
+                    menu_item("Toggle gridlines", "", "toggle-gridlines", mut v)
+                } else if name == "Data" {
+                    menu_item("Sort ascending", "", "sort-asc", mut v)
+                    menu_item("Sort descending", "", "sort-desc", mut v)
+                    menu_item("Filter Active rows", "", "toggle-filter", mut v)
+                    v.leaf("div", class: "bc-menu-sep")
+                    menu_item("Inject #CYCLE! & #NO_EXCEL demo", "", "mode-errors", mut v)
+                    menu_item("Recalculate DAG", "", "recalc", mut v)
+                } else if name == "Help" {
+                    menu_item("Formula: cell(\"B2\") * cell(\"C2\")", "", "noop", mut v)
+                    menu_item("Range: range(\"E2:E11\").reduce(...)", "", "noop", mut v)
+                    menu_item("Show shortcuts & guide", "", "open-help", mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_header(s: State, mut v: web.View<Msg>) {
+    v.header(class: "bc-header") { v =>
+        v.div(class: "bc-header__left") { v =>
+            v.div(class: "bc-brand") { v =>
+                v.span(class: "bc-brand__name") { v => v.text("Bloodcells") }
+                v.span(class: "bc-brand__slash") { v => v.text("/") }
+                v.span(class: "bc-brand__doc") { v => v.text(s.doc_name) }
+            }
+            v.nav(class: "bc-menus", label: "Workbook menu") { v =>
+                draw_menu_btn("File", s.menu_open, mut v)
+                draw_menu_btn("Edit", s.menu_open, mut v)
+                draw_menu_btn("View", s.menu_open, mut v)
+                draw_menu_btn("Data", s.menu_open, mut v)
+                draw_menu_btn("Help", s.menu_open, mut v)
+            }
+        }
+        v.div(class: "bc-header__right") { v =>
+            v.span(class: "bc-row-meta") { v => v.text(s.row_label) }
+            v.el("button", class: "bc-share-btn") { v =>
+                v.attr("type", "button")
+                v.on_click(.ToggleShare)
+                draw_ico("bc-ico bc-ico-upload", mut v)
+                v.span { v => v.text("Share") }
+            }
+        }
+    }
+}
+
+priv fn draw_toolbar(s: State, mut v: web.View<Msg>) {
+    v.div(class: "bc-toolbar") { v =>
+        v.div(class: "bc-tb-group") { v =>
+            let undo_cls = if s.can_undo { "bc-tb-btn" } else { "bc-tb-btn is-muted" }
+            let redo_cls = if s.can_redo { "bc-tb-btn" } else { "bc-tb-btn is-muted" }
+            v.el("button", class: undo_cls, title: "Undo (Ctrl+Z)", label: "Undo") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("undo"))
+                draw_ico("bc-ico bc-ico-undo", mut v)
+            }
+            v.el("button", class: redo_cls, title: "Redo (Ctrl+Y)", label: "Redo") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("redo"))
+                draw_ico("bc-ico bc-ico-redo", mut v)
+            }
+        }
+        v.leaf("div", class: "bc-tb-sep")
+        v.el("button", class: "bc-tb-btn bc-tb-zoom", title: "Cycle zoom") { v =>
+            v.attr("type", "button")
+            v.on_click(.Action("zoom-cycle"))
+            v.span { v => v.text(s.zoom_pct) }
+            draw_ico("bc-ico bc-ico-chev", mut v)
+        }
+        v.leaf("div", class: "bc-tb-sep")
+        v.div(class: "bc-tb-group") { v =>
+            v.el("button", class: "bc-tb-btn bc-tb-txt", title: "Format as currency") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("fmt-currency"))
+                v.text("$")
+            }
+            v.el("button", class: "bc-tb-btn bc-tb-txt", title: "Format as percent") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("fmt-percent"))
+                v.text("%")
+            }
+            v.el("button", class: "bc-tb-btn bc-tb-txt is-muted", title: "Toggle decimals") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("fmt-decimals"))
+                v.text(".00")
+            }
+        }
+        v.leaf("div", class: "bc-tb-sep")
+        v.div(class: "bc-tb-group") { v =>
+            let b_cls = if s.is_bold { "bc-tb-btn bc-tb-b is-active" } else { "bc-tb-btn bc-tb-b" }
+            let i_cls = if s.is_italic { "bc-tb-btn bc-tb-i is-active" } else { "bc-tb-btn bc-tb-i is-muted" }
+            v.el("button", class: b_cls, title: "Bold") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("bold"))
+                v.text("B")
+            }
+            v.el("button", class: i_cls, title: "Italic") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("italic"))
+                v.text("I")
+            }
+        }
+        v.div(class: "bc-tb-group bc-tb-align") { v =>
+            let al = if s.align == "left" { "bc-tb-btn is-active" } else { "bc-tb-btn" }
+            let ac = if s.align == "center" { "bc-tb-btn is-active" } else { "bc-tb-btn" }
+            let ar = if s.align == "right" { "bc-tb-btn is-active" } else { "bc-tb-btn" }
+            v.el("button", class: al, title: "Align left", label: "Align left") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("align-left"))
+                draw_ico("bc-ico bc-ico-align-l", mut v)
+            }
+            v.el("button", class: ac, title: "Align center", label: "Align center") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("align-center"))
+                draw_ico("bc-ico bc-ico-align-c", mut v)
+            }
+            v.el("button", class: ar, title: "Align right", label: "Align right") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("align-right"))
+                draw_ico("bc-ico bc-ico-align-r", mut v)
+            }
+        }
+        v.leaf("div", class: "bc-tb-sep")
+        v.div(class: "bc-tb-group") { v =>
+            v.el("button", class: "bc-tb-btn", title: "Toggle borders", label: "Borders") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("toggle-gridlines"))
+                draw_ico("bc-ico bc-ico-grid", mut v)
+            }
+            v.el("button", class: "bc-tb-btn", title: "Sort column", label: "Sort") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("sort-toggle"))
+                draw_ico("bc-ico bc-ico-sort", mut v)
+            }
+            v.el("button", class: "bc-tb-btn", title: "Filter active rows", label: "Filter") { v =>
+                v.attr("type", "button")
+                v.on_click(.Action("toggle-filter"))
+                draw_ico("bc-ico bc-ico-filter", mut v)
+            }
+        }
+        v.leaf("div", class: "bc-tb-sep")
+        v.el("button", class: "bc-tb-action", title: "Import CSV or TSV") { v =>
+            v.attr("type", "button")
+            v.on_click(.Action("import-csv"))
+            draw_ico("bc-ico bc-ico-upload", mut v)
+            v.span { v => v.text("Import CSV") }
+        }
+        v.leaf("div", class: "bc-tb-spacer")
+        v.el("button", class: "bc-tb-action bc-tb-export", title: "Export active sheet as CSV") { v =>
+            v.attr("type", "button")
+            v.on_click(.Action("export-csv"))
+            draw_ico("bc-ico bc-ico-download", mut v)
+            v.span { v => v.text("Export CSV") }
+        }
+    }
+}
+
+priv fn draw_formula_bar(s: State, mut v: web.View<Msg>) {
+    v.div(class: "bc-formula-bar") { v =>
+        v.div(class: "bc-name-box") { v => v.text(s.active_cell) }
+        v.div(class: "bc-lang-badge") { v => v.text("js") }
+        v.el("input", key: "formula-input", id: "bc-formula-input", class: "bc-formula-input", label: "JavaScript formula") { v =>
+            v.attr("type", "text")
+            v.attr("spellcheck", "false")
+            v.attr("autocomplete", "off")
+            v.attr("placeholder", "Value or JS expression, e.g. cell(\"B2\") * cell(\"C2\")")
+            v.value(s.formula)
+            v.on(web.INPUT) { ev =>
+                if ev.composing { .None } else { .Some(.FormulaInput(ev.value.clone())) }
+            }
+            v.on(web.KEY_DOWN) { ev =>
+                if ev.composing { .None } else { .Some(.FormulaKey(ev.key.clone())) }
+            }
+            v.on(web.FOCUS_IN) { _ev => .Some(.FormulaFocus) }
+            v.on(web.FOCUS_OUT) { _ev => .Some(.FormulaBlur) }
+        }
+        let meta_cls = if s.formula_is_error { "bc-formula-meta is-error" } else { "bc-formula-meta" }
+        v.div(class: meta_cls) { v => v.text(s.formula_meta) }
+    }
+}
+
+priv fn draw_tabs(s: State, mut v: web.View<Msg>) {
+    v.footer(class: "bc-tabbar") { v =>
+        v.div(class: "bc-tabs") { v =>
+            v.el("button", class: "bc-tab-add", title: "Add sheet", label: "Add sheet") { v =>
+                v.attr("type", "button")
+                v.on_click(.AddTab)
+                v.text("+")
+            }
+            for i in 0..s.tabs.len() {
+                let tab = s.tabs[i]
+                let is_active = tab.name == s.active_tab
+                let cls = if is_active { "bc-tab is-active" } else { "bc-tab" }
+                let tname = tab.name.clone()
+                let tkey = "tab-${tab.id}"
+                v.el("button", key: tkey, class: cls) { v =>
+                    v.attr("type", "button")
+                    v.on_click(.SelectTab(tname.clone()))
+                    v.text(tab.name)
+                }
+            }
+        }
+        let st_cls = if s.status_is_error { "bc-status is-error" } else { "bc-status" }
+        v.div(class: st_cls) { v => v.text(s.status_text) }
+    }
+}
+
+priv fn draw_share_modal(s: State, mut v: web.View<Msg>) {
+    if !s.share_open { return }
+    v.div(class: "bc-modal-backdrop") { v =>
+        v.on_click(.CloseShare)
+        v.div(class: "bc-modal") { v =>
+            v.on(web.CLICK, stop: true) { _ev => .None }
+            v.div(class: "bc-modal__title") { v => v.text("Share ${s.doc_name}") }
+            v.p(class: "bc-modal__desc") { v =>
+                v.text("Bloodcells runs locally in WebAssembly (blood-web v4) and plain JavaScript. Export a CSV or copy your workbook link.")
+            }
+            v.div(class: "bc-modal__actions") { v =>
+                let copy_label = if s.share_copied { "Link copied" } else { "Copy link" }
+                v.el("button", class: "bc-btn-primary") { v =>
+                    v.attr("type", "button")
+                    v.on_click(.CopyShare)
+                    v.text(copy_label)
+                }
+                v.el("button", class: "bc-btn-ghost") { v =>
+                    v.attr("type", "button")
+                    v.on_click(.Action("export-csv"))
+                    v.text("Download CSV")
+                }
+                v.el("button", class: "bc-btn-ghost") { v =>
+                    v.attr("type", "button")
+                    v.on_click(.CloseShare)
+                    v.text("Close")
+                }
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.div(class: "bc-app") { v =>
+        // Hidden sync input so the JS sparse DAG engine can push live metadata into Blood state.
+        v.el("input", key: "bc-sync-input", id: "bc-sync-input", class: "bc-sr-only", label: "Engine sync") { v =>
+            v.attr("type", "text")
+            v.attr("aria-hidden", "true")
+            v.attr("tabindex", "-1")
+            v.value(s.sync_buf)
+            v.on(web.INPUT) { ev =>
+                if ev.composing { .None } else { .Some(.SyncFromEngine(ev.value.clone())) }
+            }
+        }
+        draw_header(s, mut v)
+        draw_toolbar(s, mut v)
+        draw_formula_bar(s, mut v)
+        if !s.menu_open.is_empty() {
+            v.div(class: "bc-menu-dismiss") { v =>
+                v.on_click(.CloseMenu)
+            }
+        }
+        // Host container for the sparse virtualized spreadsheet grid driven via Cmds.canvas2d.
+        v.leaf("main", id: "bc-grid-host", class: "bc-grid-host")
+        draw_tabs(s, mut v)
+        draw_share_modal(s, mut v)
+        if !s.toast.is_empty() {
+            v.div(class: "bc-toast") { v =>
+                v.on_click(.DismissToast)
+                v.text(s.toast)
+            }
+        }
+    }
+}
+
+pub fn part() -> web.Part<State, Msg, web.Empty> {
+    web.Part.from("bloodcells", init, draw, on).on_mount(on_mount)
+}
+
+pub fn islands(mut b: web.Bundle) {
+    b.add(part())
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.abi.serve(islands, op, h, arg, input, mut out)
+}

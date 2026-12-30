@@ -1,0 +1,12 @@
+/// Bloodcells spreadsheet shell compiled to zero-import wasm32-unknown-unknown via blood-web v4.
+Package {
+    name: "bloodcells"
+    src: "."
+    entry: "bloodcells.bw_call"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web" }
+    ]
+}
