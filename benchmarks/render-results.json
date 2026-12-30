@@ -1,0 +1,81 @@
+{
+  "timestamp": "2026-12-30T16:28:56.405Z",
+  "errors": [],
+  "results": [
+    {
+      "mode": "canvas",
+      "totalDomNodes": 111,
+      "gridRowNodes": 0,
+      "gridCellNodes": 0,
+      "bwc2Bytes": 0,
+      "scrollSync": {
+        "avg": 24.56,
+        "p95": 35,
+        "max": 81.9,
+        "total": 1473.9
+      },
+      "scrollRaf": {
+        "avg": 23.31,
+        "p95": 37,
+        "max": 42.3,
+        "total": 1398.5
+      },
+      "updateSync": {
+        "avg": 20.77,
+        "p95": 30.6,
+        "max": 31.2,
+        "total": 623.2
+      }
+    },
+    {
+      "mode": "blood-bwc2",
+      "totalDomNodes": 110,
+      "gridRowNodes": 0,
+      "gridCellNodes": 0,
+      "bwc2Bytes": 24692,
+      "scrollSync": {
+        "avg": 39.64,
+        "p95": 56.9,
+        "max": 84.1,
+        "total": 2378.2
+      },
+      "scrollRaf": {
+        "avg": 70.81,
+        "p95": 97.7,
+        "max": 108.2,
+        "total": 4248.9
+      },
+      "updateSync": {
+        "avg": 31.16,
+        "p95": 56.4,
+        "max": 78,
+        "total": 934.7
+      }
+    },
+    {
+      "mode": "dom",
+      "totalDomNodes": 582,
+      "gridRowNodes": 23,
+      "gridCellNodes": 207,
+      "bwc2Bytes": 0,
+      "scrollSync": {
+        "avg": 52.36,
+        "p95": 108.5,
+        "max": 152.1,
+        "total": 3141.6
+      },
+      "scrollRaf": {
+        "avg": 72.76,
+        "p95": 128.3,
+        "max": 185.6,
+        "total": 4365.4
+      },
+      "updateSync": {
+        "avg": 32.73,
+        "p95": 57.4,
+        "max": 70.5,
+        "total": 981.9
+      }
+    }
+  ]
+}

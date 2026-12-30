@@ -1,0 +1,2533 @@
+/// Bloodcells Native Spreadsheet Formula, DAG, CSV & Sort Engine in Blood 0.0.26.
+///
+/// Compiled into `public/bloodcells.wasm` alongside the `blood-web` v4 UI island (`bw_call`).
+/// Uses flat contiguous arenas for bytecode, dependencies, range deps, strings, and intrusive
+/// linked-list reverse adjacency so 150,000+ live formulas allocate zero inner `Vec`s per cell.
+///
+/// Operations (`bc_calc`):
+///   1 OP_INIT      — allocate a resident `CalcSheet` handle
+///   2 OP_LOAD      — bulk-load sparse cell records, compile RPN bytecode, build CSR-like rev graph, eval
+///   3 OP_PATCH     — apply dirty cell deltas, iterative BFS dirty subgraph, iterative 3-color topo-sort
+///   4 OP_READ      — read overflow output buffer
+///   5 OP_CLOSE     — free a `CalcSheet` handle
+///   6 OP_PARSE_CSV — native RFC-4180 CSV/TSV parser + load + DAG evaluation in Blood WASM
+///   7 OP_EXPORT_CSV — native formatted RFC-4180 CSV serializer in Blood WASM
+///   8 OP_SORT_ROWS — zero-recursion bottom-up iterative merge sort over sheet rows in Blood WASM
+namespace bloodcells
+
+const OP_INIT: u32 = 1u32
+const OP_LOAD: u32 = 2u32
+const OP_PATCH: u32 = 3u32
+const OP_READ: u32 = 4u32
+const OP_CLOSE: u32 = 5u32
+const OP_PARSE_CSV: u32 = 6u32
+const OP_EXPORT_CSV: u32 = 7u32
+const OP_SORT_ROWS: u32 = 8u32
+const OP_GET_RANGE: u32 = 9u32
+const OP_LOAD_STRUCT: u32 = 10u32
+const OP_BENCH_INFO: u32 = 11u32
+
+const KIND_EMPTY: u8 = 0u8
+const KIND_NUM: u8 = 1u8
+const KIND_TEXT: u8 = 2u8
+const KIND_FORMULA: u8 = 3u8
+const KIND_NO_EXCEL: u8 = 4u8
+const KIND_UNSUPPORTED: u8 = 5u8
+
+const ERR_NONE: u8 = 0u8
+const ERR_CYCLE: u8 = 1u8
+const ERR_NO_EXCEL: u8 = 2u8
+const ERR_REF: u8 = 3u8
+const ERR_EVAL: u8 = 4u8
+
+// Flat RPN bytecode opcodes
+const BC_NUM: u8 = 1u8
+const BC_CELL: u8 = 2u8
+const BC_ADD: u8 = 3u8
+const BC_SUB: u8 = 4u8
+const BC_MUL: u8 = 5u8
+const BC_DIV: u8 = 6u8
+const BC_NEG: u8 = 7u8
+const BC_SUM_RANGE: u8 = 8u8
+const BC_AVG_RANGE: u8 = 9u8
+const BC_COUNT_RANGE: u8 = 10u8
+const BC_ABS: u8 = 11u8
+const BC_ROUND: u8 = 12u8
+const BC_FLOOR: u8 = 13u8
+const BC_CEIL: u8 = 14u8
+const BC_MIN: u8 = 15u8
+const BC_MAX: u8 = 16u8
+const BC_FILTER_EQ_COUNT: u8 = 17u8
+
+const NO_IDX: u32 = 0xffff_ffffu32
+
+pub struct RangeRect {
+    pub r0: u32
+    pub r1: u32
+    pub c0: u32
+    pub c1: u32
+}
+
+pub struct CalcSheet {
+    pub total_row: u32
+    pub key_to_slot: web.U64Map
+    // Per-slot dense parallel arrays (1 primitive each, zero per-cell inner Vecs!)
+    pub keys: Vec<u64>
+    pub kinds: Vec<u8>
+    pub num_vals: Vec<f64>
+    pub has_val: Vec<bool>
+    pub has_text_val: Vec<bool>
+    pub err_codes: Vec<u8>
+    pub text_idx: Vec<u32>
+    pub err_idx: Vec<u32>
+    pub filter_idx: Vec<u32>
+    pub suffix_idx: Vec<u32>
+    pub bc_start: Vec<u32>
+    pub bc_len: Vec<u16>
+    pub dep_start: Vec<u32>
+    pub dep_len: Vec<u16>
+    pub range_start: Vec<u32>
+    pub range_len: Vec<u16>
+    pub rev_head: Vec<u32>
+    // Flat shared arenas across the entire sheet
+    pub str_pool: Vec<str>
+    pub arena_ops: Vec<u8>
+    pub arena_nums: Vec<f64>
+    pub arena_a: Vec<u64>
+    pub arena_b: Vec<u64>
+    pub dep_pool: Vec<u64>
+    pub dep_slot_pool: Vec<u32>
+    pub range_pool: Vec<RangeRect>
+    pub rev_child: Vec<u32>
+    pub rev_next: Vec<u32>
+    pub range_slots: Vec<u32>
+    pub err_slots: Vec<u32>
+    pub sum_cache_val: Vec<f64>
+    pub sum_cache_valid: Vec<bool>
+    // Generation-stamped scratch arrays -> O(dirty) OP_PATCH with zero O(N) clears!
+    pub dirty_gen: Vec<u32>
+    pub visit_gen: Vec<u32>
+    pub color_gen: Vec<u32>
+    pub color_val: Vec<u8>
+    pub emit_gen: Vec<u32>
+    pub cur_gen: u32
+    pub formula_count: u32
+    pub unsupported_count: u32
+    pub last_dirty_count: u32
+    pub last_out: Vec<u8>
+}
+
+priv fn CalcSheet.new() -> CalcSheet {
+    CalcSheet {
+        total_row: 0u32,
+        key_to_slot: web.U64Map.new(),
+        keys: [],
+        kinds: [],
+        num_vals: [],
+        has_val: [],
+        has_text_val: [],
+        err_codes: [],
+        text_idx: [],
+        err_idx: [],
+        filter_idx: [],
+        suffix_idx: [],
+        bc_start: [],
+        bc_len: [],
+        dep_start: [],
+        dep_len: [],
+        range_start: [],
+        range_len: [],
+        rev_head: [],
+        str_pool: [],
+        arena_ops: [],
+        arena_nums: [],
+        arena_a: [],
+        arena_b: [],
+        dep_pool: [],
+        dep_slot_pool: [],
+        range_pool: [],
+        rev_child: [],
+        rev_next: [],
+        range_slots: [],
+        err_slots: [],
+        sum_cache_val: [],
+        sum_cache_valid: [],
+        dirty_gen: [],
+        visit_gen: [],
+        color_gen: [],
+        color_val: [],
+        emit_gen: [],
+        cur_gen: 1u32,
+        formula_count: 0u32,
+        unsupported_count: 0u32,
+        last_dirty_count: 0u32,
+        last_out: [],
+    }
+}
+
+priv fn intern_str(mut sh: CalcSheet, move s: str) -> u32 {
+    if s.is_empty() { return NO_IDX }
+    let idx = sh.str_pool.len().to_u32()
+    sh.str_pool.push(move s)
+    idx
+}
+
+priv fn get_pool_str(sh: CalcSheet, idx: u32) -> str {
+    if idx == NO_IDX { return "" }
+    let i = idx.to_u64()
+    if i < sh.str_pool.len() { sh.str_pool[i].clone() } else { "" }
+}
+
+priv fn pack_key(col: u32, row: u32) -> u64 {
+    (row.to_u64() << 16u64) | col.to_u64()
+}
+
+priv fn key_row(k: u64) -> u32 {
+    (k >> 16u64).to_u32()
+}
+
+priv fn key_col(k: u64) -> u32 {
+    (k & 0xffffu64).to_u32()
+}
+
+priv fn col_to_str(col: u32) -> str {
+    let bytes: Vec<u8> = []
+    let n = col + 1u32
+    while n > 0u32 {
+        let r = (n - 1u32) % 26u32
+        bytes.push((65u32 + r).to_u8())
+        n = (n - 1u32) / 26u32
+    }
+    let rev: Vec<u8> = []
+    let i = bytes.len()
+    while i > 0u64 {
+        i -= 1u64
+        rev.push(bytes[i])
+    }
+    std.bytes.to_str(rev) ?? ""
+}
+
+priv fn format_cell_key(k: u64) -> str {
+    let c = col_to_str(key_col(k))
+    let r = key_row(k)
+    "${c}${r}"
+}
+
+// --- Little-endian binary reader / writer helpers ---
+
+priv fn read_u16(buf: [u8], pos: u64) -> u16 {
+    let b0 = buf[pos].to_u16()
+    let b1 = buf[pos + 1u64].to_u16()
+    b0 | (b1 << 8u16)
+}
+
+priv fn read_u32(buf: [u8], pos: u64) -> u32 {
+    let b0 = buf[pos].to_u32()
+    let b1 = buf[pos + 1u64].to_u32()
+    let b2 = buf[pos + 2u64].to_u32()
+    let b3 = buf[pos + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u64(mut out: Vec<u8>, v: u64) {
+    push_u32(mut out, (v & 0xffff_ffffu64).to_u32())
+    push_u32(mut out, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() { out.push(b[i]) }
+}
+
+// --- ASCII / numeric / cell-ref parsing ---
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn to_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 95u8 || b == 36u8
+}
+
+priv fn slice_eq_lit(buf: [u8], pos: u64, end: u64, lit: [u8]) -> bool {
+    if pos + lit.len() > end { return false }
+    for i in 0..lit.len() {
+        if buf[pos + i] != lit[i] { return false }
+    }
+    true
+}
+
+priv fn trim_bounds(buf: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && is_ws(buf[s]) { s += 1u64 }
+    while e > s && is_ws(buf[e - 1u64]) { e -= 1u64 }
+    (s, e)
+}
+
+priv fn spans_eq(buf: [u8], s1: u64, e1: u64, s2: u64, e2: u64) -> bool {
+    let l1 = e1 - s1
+    if l1 != e2 - s2 { return false }
+    for i in 0..l1 {
+        if buf[s1 + i] != buf[s2 + i] { return false }
+    }
+    true
+}
+
+priv fn span_to_str(buf: [u8], s: u64, e: u64) -> str {
+    let v: Vec<u8> = []
+    let i = s
+    while i < e {
+        v.push(buf[i])
+        i += 1u64
+    }
+    std.bytes.to_str(v) ?? ""
+}
+
+priv fn parse_f64_span(buf: [u8], start: u64, end: u64) -> Option<f64> {
+    if start >= end { return .None }
+    let i = start
+    let neg = false
+    if buf[i] == 45u8 {
+        neg = true
+        i += 1u64
+    } else if buf[i] == 43u8 {
+        i += 1u64
+    }
+    if i >= end { return .None }
+
+    let int_part: f64 = 0.0
+    let digits = 0u32
+    while i < end && is_digit(buf[i]) {
+        int_part = int_part * 10.0 + (buf[i] - 48u8).to_f64()
+        digits += 1u32
+        i += 1u64
+    }
+
+    let frac_part: f64 = 0.0
+    let frac_scale: f64 = 1.0
+    if i < end && buf[i] == 46u8 {
+        i += 1u64
+        while i < end && is_digit(buf[i]) {
+            frac_part = frac_part * 10.0 + (buf[i] - 48u8).to_f64()
+            frac_scale = frac_scale * 10.0
+            digits += 1u32
+            i += 1u64
+        }
+    }
+    if digits == 0u32 { return .None }
+    let val: f64 = int_part + (frac_part / frac_scale)
+
+    if i < end && (buf[i] == 101u8 || buf[i] == 69u8) {
+        i += 1u64
+        let eneg = false
+        if i < end && buf[i] == 45u8 {
+            eneg = true
+            i += 1u64
+        } else if i < end && buf[i] == 43u8 {
+            i += 1u64
+        }
+        let exp: i32 = 0i32
+        let edigits = 0u32
+        while i < end && is_digit(buf[i]) {
+            if exp < 400i32 {
+                exp = exp * 10i32 + (buf[i] - 48u8).to_i32()
+            }
+            edigits += 1u32
+            i += 1u64
+        }
+        if edigits == 0u32 { return .None }
+        let p: f64 = 1.0
+        let k = 0i32
+        while k < exp {
+            p = p * 10.0
+            k += 1i32
+        }
+        if eneg { val = val / p } else { val = val * p }
+    }
+
+    if i != end { return .None }
+    .Some(if neg { -val } else { val })
+}
+
+priv fn parse_static_num(buf: [u8], start: u64, end: u64) -> Option<f64> {
+    let (s, e) = trim_bounds(buf, start, end)
+    if s >= e { return .None }
+
+    if buf[e - 1u64] == 37u8 {
+        if parse_f64_span(buf, s, e - 1u64) is .Some(v) {
+            return .Some(v / 100.0)
+        }
+        return .None
+    }
+
+    let neg = false
+    let i = s
+    if buf[i] == 45u8 {
+        neg = true
+        i += 1u64
+    }
+    if i < e && buf[i] == 36u8 {
+        i += 1u64
+        if i >= e { return .None }
+        let clean: Vec<u8> = []
+        while i < e {
+            let b = buf[i]
+            if b == 44u8 {
+                i += 1u64
+                continue
+            }
+            if is_digit(b) || b == 46u8 {
+                clean.push(b)
+                i += 1u64
+            } else {
+                return .None
+            }
+        }
+        if clean.is_empty() { return .None }
+        if parse_f64_span(clean, 0u64, clean.len()) is .Some(v) {
+            return .Some(if neg { -v } else { v })
+        }
+        return .None
+    }
+
+    parse_f64_span(buf, s, e)
+}
+
+priv fn parse_cell_ref(buf: [u8], start: u64, end: u64) -> Option<u64> {
+    let (s, e) = trim_bounds(buf, start, end)
+    if s >= e { return .None }
+    let i = s
+    let col: u32 = 0u32
+    let letters = 0u32
+    while i < e && is_alpha(buf[i]) {
+        let up = to_upper(buf[i])
+        col = col * 26u32 + (up - 64u8).to_u32()
+        letters += 1u32
+        i += 1u64
+    }
+    if letters == 0u32 || letters > 3u32 || i >= e { return .None }
+    let row: u32 = 0u32
+    let digits = 0u32
+    while i < e && is_digit(buf[i]) {
+        row = row * 10u32 + (buf[i] - 48u8).to_u32()
+        digits += 1u32
+        i += 1u64
+    }
+    if digits == 0u32 || i != e || row == 0u32 { return .None }
+    .Some(pack_key(col - 1u32, row))
+}
+
+priv fn parse_range_ref(buf: [u8], start: u64, end: u64) -> Option<RangeRect> {
+    let (s, e) = trim_bounds(buf, start, end)
+    let colon: u64 = e
+    let i = s
+    while i < e {
+        if buf[i] == 58u8 {
+            colon = i
+            break
+        }
+        i += 1u64
+    }
+    if colon == e { return .None }
+    let .Some(ka) = parse_cell_ref(buf, s, colon) else { return .None }
+    let .Some(kb) = parse_cell_ref(buf, colon + 1u64, e) else { return .None }
+    let ra = key_row(ka)
+    let ca = key_col(ka)
+    let rb = key_row(kb)
+    let cb = key_col(kb)
+    let r0 = if ra < rb { ra } else { rb }
+    let r1 = if ra > rb { ra } else { rb }
+    let c0 = if ca < cb { ca } else { cb }
+    let c1 = if ca > cb { ca } else { cb }
+    .Some(RangeRect { r0, r1, c0, c1 })
+}
+
+priv fn match_cell(buf: [u8], pos: u64, end: u64) -> bool {
+    pos + 4u64 <= end && buf[pos] == 99u8 && buf[pos + 1u64] == 101u8 && buf[pos + 2u64] == 108u8 && buf[pos + 3u64] == 108u8
+}
+
+priv fn match_range(buf: [u8], pos: u64, end: u64) -> bool {
+    pos + 5u64 <= end && buf[pos] == 114u8 && buf[pos + 1u64] == 97u8 && buf[pos + 2u64] == 110u8 && buf[pos + 3u64] == 103u8 && buf[pos + 4u64] == 101u8
+}
+
+priv fn match_sum(buf: [u8], pos: u64, end: u64) -> bool {
+    pos + 3u64 <= end && buf[pos] == 115u8 && buf[pos + 1u64] == 117u8 && buf[pos + 2u64] == 109u8
+}
+
+priv fn match_avg(buf: [u8], pos: u64, end: u64) -> bool {
+    pos + 3u64 <= end && buf[pos] == 97u8 && buf[pos + 1u64] == 118u8 && buf[pos + 2u64] == 103u8
+}
+
+priv fn match_math_dot(buf: [u8], pos: u64, end: u64) -> bool {
+    pos + 5u64 <= end && buf[pos] == 77u8 && buf[pos + 1u64] == 97u8 && buf[pos + 2u64] == 116u8 && buf[pos + 3u64] == 104u8 && buf[pos + 4u64] == 46u8
+}
+
+priv fn looks_like_formula(buf: [u8], start: u64, end: u64) -> bool {
+    let (s, e) = trim_bounds(buf, start, end)
+    if s >= e { return false }
+    let first = buf[s]
+    if first == 61u8 { return true }
+    // Fast reject: plain numeric strings (starts with digit, '-', '+' and contains no '=>', no letters except e/E)
+    if is_digit(first) || first == 36u8 {
+        let j = s
+        let has_alpha = false
+        while j < e {
+            let b = buf[j]
+            if is_alpha(b) || b == 61u8 { has_alpha = true; break }
+            j += 1u64
+        }
+        if !has_alpha { return false }
+    }
+    if first == 40u8 {
+        let j = s + 1u64
+        while j < e {
+            if buf[j] == 41u8 { return true }
+            j += 1u64
+        }
+    }
+    let i = s
+    while i < e {
+        let b = buf[i]
+        if b == 61u8 && i + 1u64 < e && buf[i + 1u64] == 62u8 { return true }
+        let prev_ok = i == s || !is_ident_char(buf[i - 1u64])
+        if prev_ok {
+            let kw_end: u64 = 0u64
+            if b == 77u8 && match_math_dot(buf, i, e) { return true }
+            else if b == 99u8 && match_cell(buf, i, e) { kw_end = i + 4u64 }
+            else if b == 114u8 && match_range(buf, i, e) { kw_end = i + 5u64 }
+            else if b == 115u8 && match_sum(buf, i, e) { kw_end = i + 3u64 }
+            else if b == 97u8 && match_avg(buf, i, e) { kw_end = i + 3u64 }
+            if kw_end > 0u64 {
+                let k = kw_end
+                while k < e && is_ws(buf[k]) { k += 1u64 }
+                if k < e && buf[k] == 40u8 { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// --- Flat-arena formula bytecode compiler (writes directly into CalcSheet arenas!) ---
+
+pub struct ParseCtx {
+    pub pos: u64
+    pub end: u64
+    pub depth: u32
+    pub ok: bool
+    pub bc_start: u32
+    pub dep_start: u32
+    pub range_start: u32
+    pub filter_lit: str
+}
+
+priv fn emit_op(mut sh: CalcSheet, op: u8, num: f64, a: u64, b: u64) {
+    sh.arena_ops.push(op)
+    sh.arena_nums.push(num)
+    sh.arena_a.push(a)
+    sh.arena_b.push(b)
+}
+
+priv fn add_dep_unique(mut sh: CalcSheet, dep_start: u32, k: u64) {
+    let i = dep_start.to_u64()
+    while i < sh.dep_pool.len() {
+        if sh.dep_pool[i] == k { return }
+        i += 1u64
+    }
+    sh.dep_pool.push(k)
+}
+
+priv fn skip_ws(buf: [u8], mut p: ParseCtx) {
+    while p.pos < p.end && is_ws(buf[p.pos]) {
+        p.pos += 1u64
+    }
+}
+
+priv fn consume_byte(buf: [u8], mut p: ParseCtx, ch: u8) -> bool {
+    skip_ws(buf, mut p)
+    if p.pos < p.end && buf[p.pos] == ch {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn read_quoted_span(buf: [u8], mut p: ParseCtx) -> Option<(u64, u64)> {
+    skip_ws(buf, mut p)
+    if p.pos >= p.end { return .None }
+    let q = buf[p.pos]
+    if q != 34u8 && q != 39u8 { return .None }
+    p.pos += 1u64
+    let s = p.pos
+    while p.pos < p.end && buf[p.pos] != q {
+        p.pos += 1u64
+    }
+    if p.pos >= p.end { return .None }
+    let e = p.pos
+    p.pos += 1u64
+    .Some((s, e))
+}
+
+priv fn read_ident_span(buf: [u8], mut p: ParseCtx) -> (u64, u64) {
+    skip_ws(buf, mut p)
+    let s = p.pos
+    while p.pos < p.end && is_ident_char(buf[p.pos]) {
+        p.pos += 1u64
+    }
+    (s, p.pos)
+}
+
+priv fn parse_range_call(buf: [u8], mut p: ParseCtx) -> Option<RangeRect> {
+    skip_ws(buf, mut p)
+    if !match_range(buf, p.pos, p.end) { return .None }
+    let saved = p.pos
+    p.pos += 5u64
+    if !consume_byte(buf, mut p, 40u8) { p.pos = saved; return .None }
+    let .Some((qs, qe)) = read_quoted_span(buf, mut p) else { p.pos = saved; return .None }
+    if !consume_byte(buf, mut p, 41u8) { p.pos = saved; return .None }
+    let .Some(rect) = parse_range_ref(buf, qs, qe) else { p.pos = saved; return .None }
+    .Some(rect)
+}
+
+priv fn parse_expr(buf: [u8], mut p: ParseCtx, mut sh: CalcSheet) {
+    if !p.ok { return }
+    if p.depth > 48u32 { p.ok = false; return }
+    p.depth += 1u32
+    parse_term(buf, mut p, mut sh)
+    while p.ok {
+        skip_ws(buf, mut p)
+        if p.pos < p.end && buf[p.pos] == 43u8 {
+            p.pos += 1u64
+            parse_term(buf, mut p, mut sh)
+            emit_op(mut sh, BC_ADD, 0.0, 0u64, 0u64)
+        } else if p.pos < p.end && buf[p.pos] == 45u8 {
+            p.pos += 1u64
+            parse_term(buf, mut p, mut sh)
+            emit_op(mut sh, BC_SUB, 0.0, 0u64, 0u64)
+        } else {
+            break
+        }
+    }
+    p.depth -= 1u32
+}
+
+priv fn parse_term(buf: [u8], mut p: ParseCtx, mut sh: CalcSheet) {
+    parse_unary(buf, mut p, mut sh)
+    while p.ok {
+        skip_ws(buf, mut p)
+        if p.pos < p.end && buf[p.pos] == 42u8 {
+            p.pos += 1u64
+            parse_unary(buf, mut p, mut sh)
+            emit_op(mut sh, BC_MUL, 0.0, 0u64, 0u64)
+        } else if p.pos < p.end && buf[p.pos] == 47u8 {
+            p.pos += 1u64
+            parse_unary(buf, mut p, mut sh)
+            emit_op(mut sh, BC_DIV, 0.0, 0u64, 0u64)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parse_unary(buf: [u8], mut p: ParseCtx, mut sh: CalcSheet) {
+    if !p.ok { return }
+    skip_ws(buf, mut p)
+    if p.pos < p.end && buf[p.pos] == 45u8 {
+        p.pos += 1u64
+        parse_unary(buf, mut p, mut sh)
+        emit_op(mut sh, BC_NEG, 0.0, 0u64, 0u64)
+        return
+    }
+    if p.pos < p.end && buf[p.pos] == 43u8 {
+        p.pos += 1u64
+        parse_unary(buf, mut p, mut sh)
+        return
+    }
+    parse_primary(buf, mut p, mut sh)
+}
+
+priv fn parse_primary(buf: [u8], mut p: ParseCtx, mut sh: CalcSheet) {
+    if !p.ok { return }
+    skip_ws(buf, mut p)
+    if p.pos >= p.end { p.ok = false; return }
+
+    if buf[p.pos] == 40u8 {
+        p.pos += 1u64
+        parse_expr(buf, mut p, mut sh)
+        if !consume_byte(buf, mut p, 41u8) { p.ok = false }
+        return
+    }
+
+    if is_digit(buf[p.pos]) || buf[p.pos] == 46u8 {
+        let s = p.pos
+        while p.pos < p.end && (is_digit(buf[p.pos]) || buf[p.pos] == 46u8) {
+            p.pos += 1u64
+        }
+        if p.pos < p.end && (buf[p.pos] == 101u8 || buf[p.pos] == 69u8) {
+            p.pos += 1u64
+            if p.pos < p.end && (buf[p.pos] == 43u8 || buf[p.pos] == 45u8) { p.pos += 1u64 }
+            while p.pos < p.end && is_digit(buf[p.pos]) { p.pos += 1u64 }
+        }
+        if parse_f64_span(buf, s, p.pos) is .Some(v) {
+            emit_op(mut sh, BC_NUM, v, 0u64, 0u64)
+        } else {
+            p.ok = false
+        }
+        return
+    }
+
+    // cell("B2")
+    if buf[p.pos] == 99u8 && match_cell(buf, p.pos, p.end) &&
+       (p.pos + 4u64 >= p.end || !is_ident_char(buf[p.pos + 4u64])) {
+        p.pos += 4u64
+        if !consume_byte(buf, mut p, 40u8) { p.ok = false; return }
+        let .Some((qs, qe)) = read_quoted_span(buf, mut p) else { p.ok = false; return }
+        if !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+        let .Some(ck) = parse_cell_ref(buf, qs, qe) else { p.ok = false; return }
+        add_dep_unique(mut sh, p.dep_start, ck)
+        emit_op(mut sh, BC_CELL, 0.0, ck, NO_IDX.to_u64())
+        return
+    }
+
+    // sum(range("E2:E11"))
+    if buf[p.pos] == 115u8 && match_sum(buf, p.pos, p.end) &&
+       (p.pos + 3u64 >= p.end || !is_ident_char(buf[p.pos + 3u64])) {
+        p.pos += 3u64
+        if !consume_byte(buf, mut p, 40u8) { p.ok = false; return }
+        let .Some(rect) = parse_range_call(buf, mut p) else { p.ok = false; return }
+        if !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+        let a = pack_key(rect.c0, rect.r0)
+        let b = pack_key(rect.c1, rect.r1)
+        sh.range_pool.push(rect)
+        emit_op(mut sh, BC_SUM_RANGE, 0.0, a, b)
+        return
+    }
+
+    // avg(range("E2:E11"))
+    if buf[p.pos] == 97u8 && match_avg(buf, p.pos, p.end) &&
+       (p.pos + 3u64 >= p.end || !is_ident_char(buf[p.pos + 3u64])) {
+        p.pos += 3u64
+        if !consume_byte(buf, mut p, 40u8) { p.ok = false; return }
+        let .Some(rect) = parse_range_call(buf, mut p) else { p.ok = false; return }
+        if !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+        let a = pack_key(rect.c0, rect.r0)
+        let b = pack_key(rect.c1, rect.r1)
+        sh.range_pool.push(rect)
+        emit_op(mut sh, BC_AVG_RANGE, 0.0, a, b)
+        return
+    }
+
+    // range("E2:E11").reduce((a, b) => a + b, 0) | .length | .filter(x => x === "...").length
+    if buf[p.pos] == 114u8 && match_range(buf, p.pos, p.end) &&
+       (p.pos + 5u64 >= p.end || !is_ident_char(buf[p.pos + 5u64])) {
+        let .Some(rect) = parse_range_call(buf, mut p) else { p.ok = false; return }
+        if !consume_byte(buf, mut p, 46u8) { p.ok = false; return }
+        skip_ws(buf, mut p)
+        if slice_eq_lit(buf, p.pos, p.end, std.bytes.of_str("length")) &&
+           (p.pos + 6u64 >= p.end || !is_ident_char(buf[p.pos + 6u64])) {
+            p.pos += 6u64
+            let a = pack_key(rect.c0, rect.r0)
+            let b = pack_key(rect.c1, rect.r1)
+            sh.range_pool.push(rect)
+            emit_op(mut sh, BC_COUNT_RANGE, 0.0, a, b)
+            return
+        }
+        if slice_eq_lit(buf, p.pos, p.end, std.bytes.of_str("reduce")) &&
+           (p.pos + 6u64 >= p.end || !is_ident_char(buf[p.pos + 6u64])) {
+            p.pos += 6u64
+            if !consume_byte(buf, mut p, 40u8) { p.ok = false; return }
+            if !consume_byte(buf, mut p, 40u8) { p.ok = false; return }
+            let (p1s, p1e) = read_ident_span(buf, mut p)
+            if p1s == p1e { p.ok = false; return }
+            if !consume_byte(buf, mut p, 44u8) { p.ok = false; return }
+            let (p2s, p2e) = read_ident_span(buf, mut p)
+            if p2s == p2e { p.ok = false; return }
+            if !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+            skip_ws(buf, mut p)
+            if !slice_eq_lit(buf, p.pos, p.end, std.bytes.of_str("=>")) { p.ok = false; return }
+            p.pos += 2u64
+            let (lhs_s, lhs_e) = read_ident_span(buf, mut p)
+            if !consume_byte(buf, mut p, 43u8) { p.ok = false; return }
+            let (rhs_s, rhs_e) = read_ident_span(buf, mut p)
+            let order1 = spans_eq(buf, lhs_s, lhs_e, p1s, p1e) && spans_eq(buf, rhs_s, rhs_e, p2s, p2e)
+            let order2 = spans_eq(buf, lhs_s, lhs_e, p2s, p2e) && spans_eq(buf, rhs_s, rhs_e, p1s, p1e)
+            if !order1 && !order2 { p.ok = false; return }
+            let init_val: f64 = 0.0
+            if consume_byte(buf, mut p, 44u8) {
+                skip_ws(buf, mut p)
+                let ns = p.pos
+                if p.pos < p.end && (buf[p.pos] == 45u8 || buf[p.pos] == 43u8) { p.pos += 1u64 }
+                while p.pos < p.end && (is_digit(buf[p.pos]) || buf[p.pos] == 46u8) { p.pos += 1u64 }
+                let .Some(iv) = parse_f64_span(buf, ns, p.pos) else { p.ok = false; return }
+                init_val = iv
+            }
+            if !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+            let a = pack_key(rect.c0, rect.r0)
+            let b = pack_key(rect.c1, rect.r1)
+            sh.range_pool.push(rect)
+            emit_op(mut sh, BC_SUM_RANGE, 0.0, a, b)
+            if init_val != 0.0 {
+                emit_op(mut sh, BC_NUM, init_val, 0u64, 0u64)
+                emit_op(mut sh, BC_ADD, 0.0, 0u64, 0u64)
+            }
+            return
+        }
+        if slice_eq_lit(buf, p.pos, p.end, std.bytes.of_str("filter")) &&
+           (p.pos + 6u64 >= p.end || !is_ident_char(buf[p.pos + 6u64])) {
+            p.pos += 6u64
+            if !consume_byte(buf, mut p, 40u8) { p.ok = false; return }
+            let has_paren = consume_byte(buf, mut p, 40u8)
+            let (ps, pe) = read_ident_span(buf, mut p)
+            if ps == pe { p.ok = false; return }
+            if has_paren && !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+            skip_ws(buf, mut p)
+            if !slice_eq_lit(buf, p.pos, p.end, std.bytes.of_str("=>")) { p.ok = false; return }
+            p.pos += 2u64
+            let (lhs_s, lhs_e) = read_ident_span(buf, mut p)
+            if !spans_eq(buf, lhs_s, lhs_e, ps, pe) { p.ok = false; return }
+            skip_ws(buf, mut p)
+            if slice_eq_lit(buf, p.pos, p.end, std.bytes.of_str("===")) {
+                p.pos += 3u64
+            } else if slice_eq_lit(buf, p.pos, p.end, std.bytes.of_str("==")) {
+                p.pos += 2u64
+            } else {
+                p.ok = false; return
+            }
+            let .Some((ls, le)) = read_quoted_span(buf, mut p) else { p.ok = false; return }
+            if !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+            if !consume_byte(buf, mut p, 46u8) { p.ok = false; return }
+            skip_ws(buf, mut p)
+            if !slice_eq_lit(buf, p.pos, p.end, std.bytes.of_str("length")) { p.ok = false; return }
+            p.pos += 6u64
+            let a = pack_key(rect.c0, rect.r0)
+            let b = pack_key(rect.c1, rect.r1)
+            p.filter_lit = span_to_str(buf, ls, le)
+            sh.range_pool.push(rect)
+            emit_op(mut sh, BC_FILTER_EQ_COUNT, 0.0, a, b)
+            return
+        }
+        p.ok = false
+        return
+    }
+
+    // Math.abs / round / floor / ceil / min / max
+    if slice_eq_lit(buf, p.pos, p.end, std.bytes.of_str("Math.")) {
+        p.pos += 5u64
+        let (ms, me) = read_ident_span(buf, mut p)
+        if !consume_byte(buf, mut p, 40u8) { p.ok = false; return }
+        if slice_eq_lit(buf, ms, me, std.bytes.of_str("abs")) && me - ms == 3u64 {
+            parse_expr(buf, mut p, mut sh)
+            if !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+            emit_op(mut sh, BC_ABS, 0.0, 0u64, 0u64)
+            return
+        }
+        if slice_eq_lit(buf, ms, me, std.bytes.of_str("round")) && me - ms == 5u64 {
+            parse_expr(buf, mut p, mut sh)
+            if !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+            emit_op(mut sh, BC_ROUND, 0.0, 0u64, 0u64)
+            return
+        }
+        if slice_eq_lit(buf, ms, me, std.bytes.of_str("floor")) && me - ms == 5u64 {
+            parse_expr(buf, mut p, mut sh)
+            if !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+            emit_op(mut sh, BC_FLOOR, 0.0, 0u64, 0u64)
+            return
+        }
+        if slice_eq_lit(buf, ms, me, std.bytes.of_str("ceil")) && me - ms == 4u64 {
+            parse_expr(buf, mut p, mut sh)
+            if !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+            emit_op(mut sh, BC_CEIL, 0.0, 0u64, 0u64)
+            return
+        }
+        if slice_eq_lit(buf, ms, me, std.bytes.of_str("min")) && me - ms == 3u64 {
+            parse_expr(buf, mut p, mut sh)
+            let argc = 1u32
+            while p.ok && consume_byte(buf, mut p, 44u8) {
+                parse_expr(buf, mut p, mut sh)
+                emit_op(mut sh, BC_MIN, 0.0, 0u64, 0u64)
+                argc += 1u32
+            }
+            if argc < 2u32 || !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+            return
+        }
+        if slice_eq_lit(buf, ms, me, std.bytes.of_str("max")) && me - ms == 3u64 {
+            parse_expr(buf, mut p, mut sh)
+            let argc = 1u32
+            while p.ok && consume_byte(buf, mut p, 44u8) {
+                parse_expr(buf, mut p, mut sh)
+                emit_op(mut sh, BC_MAX, 0.0, 0u64, 0u64)
+                argc += 1u32
+            }
+            if argc < 2u32 || !consume_byte(buf, mut p, 41u8) { p.ok = false; return }
+            return
+        }
+        p.ok = false
+        return
+    }
+
+    p.ok = false
+}
+
+// --- Slot & flat intrusive linked-list adjacency management ---
+
+priv fn ensure_slot(mut sh: CalcSheet, k: u64) -> u32 {
+    if sh.key_to_slot.lookup(k) is .Some(existing) {
+        return existing.to_u32()
+    }
+    let slot = sh.keys.len().to_u32()
+    let _ = sh.key_to_slot.put(k, slot.to_u64())
+    sh.keys.push(k)
+    sh.kinds.push(KIND_EMPTY)
+    sh.num_vals.push(0.0)
+    sh.has_val.push(false)
+    sh.has_text_val.push(false)
+    sh.err_codes.push(ERR_NONE)
+    sh.text_idx.push(NO_IDX)
+    sh.err_idx.push(NO_IDX)
+    sh.filter_idx.push(NO_IDX)
+    sh.suffix_idx.push(NO_IDX)
+    sh.bc_start.push(0u32)
+    sh.bc_len.push(0u16)
+    sh.dep_start.push(0u32)
+    sh.dep_len.push(0u16)
+    sh.range_start.push(0u32)
+    sh.range_len.push(0u16)
+    sh.rev_head.push(NO_IDX)
+    sh.sum_cache_val.push(0.0)
+    sh.sum_cache_valid.push(false)
+    sh.dirty_gen.push(0u32)
+    sh.visit_gen.push(0u32)
+    sh.color_gen.push(0u32)
+    sh.color_val.push(0u8)
+    sh.emit_gen.push(0u32)
+    slot
+}
+
+priv fn bump_gen(mut sh: CalcSheet) -> u32 {
+    if sh.cur_gen >= 0xffff_fffeu32 {
+        for i in 0..sh.dirty_gen.len() {
+            sh.dirty_gen[i] = 0u32
+            sh.visit_gen[i] = 0u32
+            sh.color_gen[i] = 0u32
+            sh.emit_gen[i] = 0u32
+        }
+        sh.cur_gen = 1u32
+    } else {
+        sh.cur_gen += 1u32
+    }
+    sh.cur_gen
+}
+
+priv fn track_err_slot(mut sh: CalcSheet, slot: u32) {
+    for i in 0..sh.err_slots.len() {
+        if sh.err_slots[i] == slot { return }
+    }
+    sh.err_slots.push(slot)
+}
+
+priv fn untrack_err_slot(mut sh: CalcSheet, slot: u32) {
+    let i: u64 = 0u64
+    while i < sh.err_slots.len() {
+        if sh.err_slots[i] == slot {
+            let last = sh.err_slots.len() - 1u64
+            sh.err_slots[i] = sh.err_slots[last]
+            let _ = sh.err_slots.pop() ?? 0u32
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn add_rev_edge_fast(mut sh: CalcSheet, dep_slot: u32, child_slot: u32) {
+    let di = dep_slot.to_u64()
+    let eid = sh.rev_child.len().to_u32()
+    sh.rev_child.push(child_slot)
+    sh.rev_next.push(sh.rev_head[di])
+    sh.rev_head[di] = eid
+}
+
+priv fn add_rev_edge_unique(mut sh: CalcSheet, dep_slot: u32, child_slot: u32) {
+    let di = dep_slot.to_u64()
+    let cur = sh.rev_head[di]
+    while cur != NO_IDX {
+        if sh.rev_child[cur.to_u64()] == child_slot { return }
+        cur = sh.rev_next[cur.to_u64()]
+    }
+    add_rev_edge_fast(mut sh, dep_slot, child_slot)
+}
+
+priv fn remove_rev_edge(mut sh: CalcSheet, dep_slot: u32, child_slot: u32) {
+    let di = dep_slot.to_u64()
+    let prev = NO_IDX
+    let cur = sh.rev_head[di]
+    while cur != NO_IDX {
+        let cu = cur.to_u64()
+        let nxt = sh.rev_next[cu]
+        if sh.rev_child[cu] == child_slot {
+            if prev == NO_IDX {
+                sh.rev_head[di] = nxt
+            } else {
+                sh.rev_next[prev.to_u64()] = nxt
+            }
+            return
+        }
+        prev = cur
+        cur = nxt
+    }
+}
+
+priv fn remove_range_watcher(mut sh: CalcSheet, slot: u32) {
+    let i: u64 = 0u64
+    while i < sh.range_slots.len() {
+        if sh.range_slots[i] == slot {
+            let last = sh.range_slots.len() - 1u64
+            sh.range_slots[i] = sh.range_slots[last]
+            let _ = sh.range_slots.pop() ?? 0u32
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn add_range_watcher(mut sh: CalcSheet, slot: u32) {
+    for i in 0..sh.range_slots.len() {
+        if sh.range_slots[i] == slot { return }
+    }
+    sh.range_slots.push(slot)
+}
+
+priv fn set_cell_bytes(mut sh: CalcSheet, col: u32, row: u32, buf: [u8], start: u64, end: u64, link_rev: bool) -> u32 {
+    let k = pack_key(col, row)
+    let slot = ensure_slot(mut sh, k)
+    let si = slot.to_u64()
+
+    let old_kind = sh.kinds[si]
+    if old_kind == KIND_FORMULA || old_kind == KIND_NO_EXCEL || old_kind == KIND_UNSUPPORTED {
+        if sh.formula_count > 0u32 { sh.formula_count -= 1u32 }
+    }
+    if old_kind == KIND_UNSUPPORTED && sh.unsupported_count > 0u32 {
+        sh.unsupported_count -= 1u32
+    }
+
+    if link_rev {
+        let d_start = sh.dep_start[si].to_u64()
+        let d_len = sh.dep_len[si].to_u64()
+        let i: u64 = 0u64
+        while i < d_len {
+            let dk = sh.dep_pool[d_start + i]
+            if sh.key_to_slot.lookup(dk) is .Some(ds) {
+                remove_rev_edge(mut sh, ds.to_u32(), slot)
+            }
+            i += 1u64
+        }
+        if sh.range_len[si] > 0u16 {
+            remove_range_watcher(mut sh, slot)
+        }
+    }
+
+    sh.bc_len[si] = 0u16
+    sh.dep_len[si] = 0u16
+    sh.range_len[si] = 0u16
+    sh.filter_idx[si] = NO_IDX
+    sh.suffix_idx[si] = NO_IDX
+    sh.text_idx[si] = NO_IDX
+    sh.has_text_val[si] = false
+    sh.err_codes[si] = ERR_NONE
+    sh.err_idx[si] = NO_IDX
+
+    if start >= end || (sh.total_row > 0u32 && row == sh.total_row && col == 8u32) {
+        sh.kinds[si] = if start >= end { KIND_EMPTY } else { KIND_TEXT }
+        sh.has_val[si] = false
+        sh.num_vals[si] = 0.0
+        if start < end {
+            sh.text_idx[si] = intern_str(mut sh, span_to_str(buf, start, end))
+            sh.has_text_val[si] = true
+        }
+        return slot
+    }
+
+    let (ts, te) = trim_bounds(buf, start, end)
+    if ts >= te {
+        sh.kinds[si] = KIND_EMPTY
+        sh.has_val[si] = false
+        sh.num_vals[si] = 0.0
+        return slot
+    }
+
+    if !looks_like_formula(buf, ts, te) {
+        if parse_static_num(buf, ts, te) is .Some(v) {
+            sh.kinds[si] = KIND_NUM
+            sh.num_vals[si] = v
+            sh.has_val[si] = true
+        } else {
+            sh.kinds[si] = KIND_TEXT
+            sh.num_vals[si] = 0.0
+            sh.has_val[si] = false
+            sh.text_idx[si] = intern_str(mut sh, span_to_str(buf, ts, te))
+            sh.has_text_val[si] = true
+        }
+        return slot
+    }
+
+    sh.formula_count += 1u32
+    if buf[ts] == 61u8 {
+        sh.kinds[si] = KIND_NO_EXCEL
+        sh.has_val[si] = false
+        sh.err_codes[si] = ERR_NO_EXCEL
+        let raw_s = span_to_str(buf, ts, te)
+        sh.err_idx[si] = intern_str(mut sh, "Typed ${raw_s}")
+        return slot
+    }
+
+    // Optional trailing string concatenation: `<numeric_expr> + " suffix"`
+    let expr_end = te
+    let suffix_s = ""
+    if buf[te - 1u64] == 34u8 || buf[te - 1u64] == 39u8 {
+        let q = buf[te - 1u64]
+        let q_open = te - 1u64
+        let found_q = false
+        while q_open > ts {
+            q_open -= 1u64
+            if buf[q_open] == q {
+                found_q = true
+                break
+            }
+        }
+        if found_q && q_open > ts {
+            let plus_pos = q_open
+            while plus_pos > ts && is_ws(buf[plus_pos - 1u64]) { plus_pos -= 1u64 }
+            if plus_pos > ts && buf[plus_pos - 1u64] == 43u8 {
+                let lhs_end = plus_pos - 1u64
+                while lhs_end > ts && is_ws(buf[lhs_end - 1u64]) { lhs_end -= 1u64 }
+                if lhs_end > ts {
+                    expr_end = lhs_end
+                    suffix_s = span_to_str(buf, q_open + 1u64, te - 1u64)
+                }
+            }
+        }
+    }
+
+    let bc_s = sh.arena_ops.len().to_u32()
+    let dep_s = sh.dep_pool.len().to_u32()
+    let rng_s = sh.range_pool.len().to_u32()
+    let p = ParseCtx {
+        pos: ts,
+        end: expr_end,
+        depth: 0u32,
+        ok: true,
+        bc_start: bc_s,
+        dep_start: dep_s,
+        range_start: rng_s,
+        filter_lit: "",
+    }
+    parse_expr(buf, mut p, mut sh)
+    skip_ws(buf, mut p)
+    let bc_n = sh.arena_ops.len() - bc_s.to_u64()
+    if !p.ok || p.pos != expr_end || bc_n == 0u64 || bc_n > 65535u64 {
+        // Rewind arena pushes on unsupported JS formula
+        while sh.arena_ops.len() > bc_s.to_u64() {
+            let _ = sh.arena_ops.pop() ?? 0u8
+            let _ = sh.arena_nums.pop() ?? 0.0
+            let _ = sh.arena_a.pop() ?? 0u64
+            let _ = sh.arena_b.pop() ?? 0u64
+        }
+        while sh.dep_pool.len() > dep_s.to_u64() {
+            let _ = sh.dep_pool.pop() ?? 0u64
+        }
+        while sh.range_pool.len() > rng_s.to_u64() {
+            let _ = sh.range_pool.pop() ?? RangeRect { r0: 0u32, r1: 0u32, c0: 0u32, c1: 0u32 }
+        }
+        sh.kinds[si] = KIND_UNSUPPORTED
+        sh.unsupported_count += 1u32
+        sh.has_val[si] = false
+        return slot
+    }
+
+    let dep_n = sh.dep_pool.len() - dep_s.to_u64()
+    let rng_n = sh.range_pool.len() - rng_s.to_u64()
+    sh.kinds[si] = KIND_FORMULA
+    sh.bc_start[si] = bc_s
+    sh.bc_len[si] = bc_n.to_u16()
+    sh.dep_start[si] = dep_s
+    sh.dep_len[si] = dep_n.to_u16()
+    sh.range_start[si] = rng_s
+    sh.range_len[si] = rng_n.to_u16()
+    if !p.filter_lit.is_empty() {
+        sh.filter_idx[si] = intern_str(mut sh, move p.filter_lit)
+    }
+    if !suffix_s.is_empty() {
+        sh.suffix_idx[si] = intern_str(mut sh, move suffix_s)
+    }
+    if rng_n > 0u64 {
+        add_range_watcher(mut sh, slot)
+    }
+    if link_rev && dep_n > 0u64 {
+        let i: u64 = 0u64
+        while i < dep_n {
+            let dk = sh.dep_pool[dep_s.to_u64() + i]
+            let ds = ensure_slot(mut sh, dk)
+            while sh.dep_slot_pool.len() < sh.dep_pool.len() { sh.dep_slot_pool.push(NO_IDX) }
+            sh.dep_slot_pool[dep_s.to_u64() + i] = ds
+            add_rev_edge_unique(mut sh, ds, slot)
+            i += 1u64
+        }
+        let bl = sh.bc_len[si].to_u64()
+        let bi: u64 = 0u64
+        while bi < bl {
+            let idx = bc_s.to_u64() + bi
+            if sh.arena_ops[idx] == BC_CELL {
+                if sh.key_to_slot.lookup(sh.arena_a[idx]) is .Some(dslot) {
+                    sh.arena_b[idx] = dslot
+                }
+            }
+            bi += 1u64
+        }
+    }
+    slot
+}
+
+priv fn rebuild_all_rev_deps(mut sh: CalcSheet) {
+    let n = sh.keys.len()
+    for i in 0..n {
+        sh.rev_head[i] = NO_IDX
+    }
+    sh.rev_child = []
+    sh.rev_next = []
+    sh.dep_slot_pool = Vec.filled<u32>(sh.dep_pool.len(), NO_IDX)
+    let slot_i: u64 = 0u64
+    while slot_i < n {
+        if sh.kinds[slot_i] == KIND_FORMULA {
+            let ds = sh.dep_start[slot_i].to_u64()
+            let dl = sh.dep_len[slot_i].to_u64()
+            let j: u64 = 0u64
+            while j < dl {
+                let dk = sh.dep_pool[ds + j]
+                let dep_slot = ensure_slot(mut sh, dk)
+                sh.dep_slot_pool[ds + j] = dep_slot
+                add_rev_edge_fast(mut sh, dep_slot, slot_i.to_u32())
+                j += 1u64
+            }
+            // Resolve BC_CELL slot indices once so eval_slot_vm is pure O(1) array indexing!
+            let bs = sh.bc_start[slot_i].to_u64()
+            let bl = sh.bc_len[slot_i].to_u64()
+            let bi: u64 = 0u64
+            while bi < bl {
+                let idx = bs + bi
+                if sh.arena_ops[idx] == BC_CELL {
+                    if sh.key_to_slot.lookup(sh.arena_a[idx]) is .Some(dslot) {
+                        sh.arena_b[idx] = dslot
+                    }
+                }
+                bi += 1u64
+            }
+        }
+        slot_i += 1u64
+    }
+}
+
+// --- Math helpers & VM ---
+
+priv fn f64_floor(x: f64) -> f64 {
+    let i = x.to_i64().to_f64()
+    if x < i { i - 1.0 } else { i }
+}
+
+priv fn f64_ceil(x: f64) -> f64 {
+    let i = x.to_i64().to_f64()
+    if x > i { i + 1.0 } else { i }
+}
+
+priv fn f64_round(x: f64) -> f64 {
+    f64_floor(x + 0.5)
+}
+
+priv fn eval_range_agg(sh: CalcSheet, op: u8, a: u64, b: u64, filter_idx: u32) -> f64 {
+    let r0 = key_row(a)
+    let c0 = key_col(a)
+    let r1 = key_row(b)
+    let c1 = key_col(b)
+    let rows = (r1 - r0 + 1u32).to_u64()
+    let cols = (c1 - c0 + 1u32).to_u64()
+    let area = rows * cols
+    let nslots = sh.keys.len()
+    let flit = if op == BC_FILTER_EQ_COUNT { get_pool_str(sh, filter_idx) } else { "" }
+
+    let sum: f64 = 0.0
+    let count = 0u64
+
+    if area > nslots * 4u64 && area > 4096u64 {
+        let i: u64 = 0u64
+        while i < nslots {
+            let k = sh.keys[i]
+            let r = key_row(k)
+            let c = key_col(k)
+            if r >= r0 && r <= r1 && c >= c0 && c <= c1 {
+                if sh.err_codes[i] == ERR_NONE {
+                    if op == BC_COUNT_RANGE {
+                        if sh.has_val[i] || sh.has_text_val[i] { count += 1u64 }
+                    } else if op == BC_FILTER_EQ_COUNT {
+                        if sh.has_text_val[i] && sh.text_idx[i] != NO_IDX && sh.str_pool[sh.text_idx[i].to_u64()] == flit {
+                            count += 1u64
+                        }
+                    } else if sh.has_val[i] {
+                        sum += sh.num_vals[i]
+                        count += 1u64
+                    }
+                }
+            }
+            i += 1u64
+        }
+    } else {
+        let r = r0
+        while r <= r1 {
+            let c = c0
+            while c <= c1 {
+                if sh.key_to_slot.lookup(pack_key(c, r)) is .Some(si) {
+                    if sh.err_codes[si] == ERR_NONE {
+                        if op == BC_COUNT_RANGE {
+                            if sh.has_val[si] || sh.has_text_val[si] { count += 1u64 }
+                        } else if op == BC_FILTER_EQ_COUNT {
+                            if sh.has_text_val[si] && sh.text_idx[si] != NO_IDX && sh.str_pool[sh.text_idx[si].to_u64()] == flit {
+                                count += 1u64
+                            }
+                        } else if sh.has_val[si] {
+                            sum += sh.num_vals[si]
+                            count += 1u64
+                        }
+                    }
+                }
+                c += 1u32
+            }
+            r += 1u32
+        }
+    }
+
+    if op == BC_COUNT_RANGE || op == BC_FILTER_EQ_COUNT { return count.to_f64() }
+    if op == BC_AVG_RANGE {
+        return if count > 0u64 { sum / count.to_f64() } else { 0.0 }
+    }
+    sum
+}
+
+priv fn eval_slot_vm(mut sh: CalcSheet, slot: u32, mut stack: Vec<f64>) {
+    let si = slot.to_u64()
+    if sh.kinds[si] != KIND_FORMULA || sh.err_codes[si] != ERR_NONE { return }
+    let bs = sh.bc_start[si].to_u64()
+    let bl = sh.bc_len[si].to_u64()
+    while !stack.is_empty() { let _ = stack.pop() ?? 0.0 }
+
+    let i: u64 = 0u64
+    while i < bl {
+        let idx = bs + i
+        let op = sh.arena_ops[idx]
+        if op == BC_NUM {
+            stack.push(sh.arena_nums[idx])
+        } else if op == BC_CELL {
+            let cached = sh.arena_b[idx]
+            if cached != NO_IDX.to_u64() {
+                let d_err = sh.err_codes[cached]
+                if d_err != ERR_NONE {
+                    if d_err == ERR_CYCLE {
+                        sh.err_codes[si] = ERR_CYCLE
+                        sh.err_idx[si] = sh.err_idx[cached]
+                    } else {
+                        sh.err_codes[si] = ERR_REF
+                        let name = format_cell_key(sh.arena_a[idx])
+                        sh.err_idx[si] = intern_str(mut sh, "ERR:${name}")
+                    }
+                    track_err_slot(mut sh, slot)
+                    sh.has_val[si] = false
+                    sh.has_text_val[si] = false
+                    return
+                }
+                if sh.has_val[cached] {
+                    stack.push(sh.num_vals[cached])
+                } else {
+                    stack.push(0.0)
+                }
+            } else {
+                stack.push(0.0)
+            }
+        } else if op == BC_SUM_RANGE || op == BC_AVG_RANGE || op == BC_COUNT_RANGE || op == BC_FILTER_EQ_COUNT {
+            if op == BC_SUM_RANGE && bl == 1u64 && sh.range_len[si] == 1u16 && sh.sum_cache_valid[si] {
+                stack.push(sh.sum_cache_val[si])
+            } else {
+                let v = eval_range_agg(sh, op, sh.arena_a[idx], sh.arena_b[idx], sh.filter_idx[si])
+                if op == BC_SUM_RANGE && bl == 1u64 && sh.range_len[si] == 1u16 {
+                    sh.sum_cache_val[si] = v
+                    sh.sum_cache_valid[si] = true
+                }
+                stack.push(v)
+            }
+        } else if op == BC_NEG {
+            let sl = stack.len()
+            if sl == 0u64 { sh.err_codes[si] = ERR_EVAL; sh.has_val[si] = false; return }
+            stack[sl - 1u64] = -stack[sl - 1u64]
+        } else if op == BC_ABS {
+            let sl = stack.len()
+            if sl == 0u64 { sh.err_codes[si] = ERR_EVAL; sh.has_val[si] = false; return }
+            stack[sl - 1u64] = stack[sl - 1u64].abs()
+        } else if op == BC_ROUND {
+            let sl = stack.len()
+            if sl == 0u64 { sh.err_codes[si] = ERR_EVAL; sh.has_val[si] = false; return }
+            stack[sl - 1u64] = f64_round(stack[sl - 1u64])
+        } else if op == BC_FLOOR {
+            let sl = stack.len()
+            if sl == 0u64 { sh.err_codes[si] = ERR_EVAL; sh.has_val[si] = false; return }
+            stack[sl - 1u64] = f64_floor(stack[sl - 1u64])
+        } else if op == BC_CEIL {
+            let sl = stack.len()
+            if sl == 0u64 { sh.err_codes[si] = ERR_EVAL; sh.has_val[si] = false; return }
+            stack[sl - 1u64] = f64_ceil(stack[sl - 1u64])
+        } else {
+            let sl = stack.len()
+            if sl < 2u64 { sh.err_codes[si] = ERR_EVAL; sh.has_val[si] = false; return }
+            let b = stack[sl - 1u64]
+            let a = stack[sl - 2u64]
+            let _ = stack.pop() ?? 0.0
+            let res = if op == BC_ADD { a + b }
+            else if op == BC_SUB { a - b }
+            else if op == BC_MUL { a * b }
+            else if op == BC_DIV { a / b }
+            else if op == BC_MIN { if a < b { a } else { b } }
+            else if op == BC_MAX { if a > b { a } else { b } }
+            else { 0.0 }
+            stack[sl - 2u64] = res
+        }
+        i += 1u64
+    }
+
+    if stack.len() == 1u64 {
+        let out_v = stack[0u64]
+        if out_v.is_nan() || out_v.is_infinite() {
+            sh.err_codes[si] = ERR_EVAL
+            sh.err_idx[si] = intern_str(mut sh, "Invalid number")
+            track_err_slot(mut sh, slot)
+            sh.has_val[si] = false
+            sh.has_text_val[si] = false
+        } else if sh.suffix_idx[si] != NO_IDX {
+            let iv = out_v.to_i64()
+            let sfx = get_pool_str(sh, sh.suffix_idx[si])
+            let txt = if iv.to_f64() == out_v { "${iv}${sfx}" } else { "${out_v}${sfx}" }
+            sh.text_idx[si] = intern_str(mut sh, move txt)
+            sh.has_text_val[si] = true
+            sh.has_val[si] = false
+            sh.err_codes[si] = ERR_NONE
+        } else {
+            sh.num_vals[si] = out_v
+            sh.has_val[si] = true
+            sh.has_text_val[si] = false
+            sh.err_codes[si] = ERR_NONE
+        }
+    } else {
+        sh.err_codes[si] = ERR_EVAL
+        track_err_slot(mut sh, slot)
+        sh.has_val[si] = false
+        sh.has_text_val[si] = false
+    }
+}
+
+priv fn eval_dirty_slots(mut sh: CalcSheet, dirty_list: Vec<u32>, gen: u32) -> Vec<u32> {
+    let order: Vec<u32> = []
+    let dfs_slot: Vec<u32> = []
+    let dfs_edge: Vec<u64> = []
+    let dfs_mode: Vec<u8> = []
+    let path: Vec<u32> = []
+
+    for i in 0..dirty_list.len() {
+        let s_u32 = dirty_list[i]
+        let s = s_u32.to_u64()
+        if sh.kinds[s] == KIND_FORMULA {
+            if sh.err_codes[s] != ERR_NONE {
+                untrack_err_slot(mut sh, s_u32)
+            }
+            sh.err_codes[s] = ERR_NONE
+            sh.err_idx[s] = NO_IDX
+        }
+    }
+
+    let d_idx: u64 = 0u64
+    while d_idx < dirty_list.len() {
+        let start_s = dirty_list[d_idx]
+        d_idx += 1u64
+        let start_u = start_s.to_u64()
+        if sh.kinds[start_u] != KIND_FORMULA || sh.color_gen[start_u] == gen { continue }
+
+        sh.color_gen[start_u] = gen
+        sh.color_val[start_u] = 1u8
+        path.push(start_s)
+        dfs_slot.push(start_s)
+        dfs_edge.push(0u64)
+        dfs_mode.push(0u8)
+
+        while !dfs_slot.is_empty() {
+            let top = dfs_slot.len() - 1u64
+            let cur_s = dfs_slot[top]
+            let cur_u = cur_s.to_u64()
+            let mode = dfs_mode[top]
+            let ei = dfs_edge[top]
+
+            let next_slot = NO_IDX
+            if mode == 0u8 {
+                let d_start = sh.dep_start[cur_u].to_u64()
+                let dlen = sh.dep_len[cur_u].to_u64()
+                while ei < dlen {
+                    let ds_u32 = sh.dep_slot_pool[d_start + ei]
+                    ei += 1u64
+                    if ds_u32 != NO_IDX {
+                        let ds_u64 = ds_u32.to_u64()
+                        if sh.dirty_gen[ds_u64] == gen && sh.kinds[ds_u64] == KIND_FORMULA {
+                            next_slot = ds_u32
+                            break
+                        }
+                    }
+                }
+                dfs_edge[top] = ei
+                if next_slot == NO_IDX && sh.range_len[cur_u] > 0u16 {
+                    dfs_mode[top] = 1u8
+                    dfs_edge[top] = 0u64
+                    continue
+                }
+            } else {
+                let r_start = sh.range_start[cur_u].to_u64()
+                let rlen = sh.range_len[cur_u].to_u64()
+                let total_d = dirty_list.len()
+                while ei < total_d {
+                    let cand = dirty_list[ei]
+                    ei += 1u64
+                    let cu = cand.to_u64()
+                    if sh.kinds[cu] != KIND_FORMULA { continue }
+                    let ck = sh.keys[cu]
+                    let cr = key_row(ck)
+                    let cc = key_col(ck)
+                    let hit = false
+                    let ri: u64 = 0u64
+                    while ri < rlen {
+                        let rg = sh.range_pool[r_start + ri]
+                        if cr >= rg.r0 && cr <= rg.r1 && cc >= rg.c0 && cc <= rg.c1 {
+                            hit = true
+                            break
+                        }
+                        ri += 1u64
+                    }
+                    if hit {
+                        next_slot = cand
+                        break
+                    }
+                }
+                dfs_edge[top] = ei
+            }
+
+            if next_slot != NO_IDX {
+                let nu = next_slot.to_u64()
+                let c_state = if sh.color_gen[nu] == gen { sh.color_val[nu] } else { 0u8 }
+                if c_state == 0u8 {
+                    sh.color_gen[nu] = gen
+                    sh.color_val[nu] = 1u8
+                    path.push(next_slot)
+                    dfs_slot.push(next_slot)
+                    dfs_edge.push(0u64)
+                    dfs_mode.push(0u8)
+                } else if c_state == 1u8 {
+                    let p_start: u64 = 0u64
+                    while p_start < path.len() && path[p_start] != next_slot {
+                        p_start += 1u64
+                    }
+                    let chain = ""
+                    let pi = p_start
+                    while pi < path.len() {
+                        let nm = format_cell_key(sh.keys[path[pi].to_u64()])
+                        if pi == p_start { chain = nm } else { chain = "${chain} -> ${nm}" }
+                        pi += 1u64
+                    }
+                    let back_nm = format_cell_key(sh.keys[nu])
+                    chain = "${chain} -> ${back_nm}"
+                    let chain_idx = intern_str(mut sh, move chain)
+                    let ci = p_start
+                    while ci < path.len() {
+                        let cs_u32 = path[ci]
+                        let cs = cs_u32.to_u64()
+                        if sh.err_codes[cs] == ERR_NONE {
+                            sh.err_codes[cs] = ERR_CYCLE
+                            sh.err_idx[cs] = chain_idx
+                            track_err_slot(mut sh, cs_u32)
+                            sh.has_val[cs] = false
+                            sh.has_text_val[cs] = false
+                        }
+                        ci += 1u64
+                    }
+                }
+            } else {
+                let _ = dfs_slot.pop() ?? 0u32
+                let _ = dfs_edge.pop() ?? 0u64
+                let _ = dfs_mode.pop() ?? 0u8
+                let _ = path.pop() ?? 0u32
+                sh.color_val[cur_u] = 2u8
+                order.push(cur_s)
+            }
+        }
+    }
+
+    let vm_stack: Vec<f64> = []
+    let has_watchers = !sh.range_slots.is_empty()
+    for i in 0..order.len() {
+        let s = order[i]
+        let su = s.to_u64()
+        let old_has = false
+        let old_val: f64 = 0.0
+        let old_err = ERR_NONE
+        if has_watchers {
+            old_has = sh.has_val[su]
+            old_val = sh.num_vals[su]
+            old_err = sh.err_codes[su]
+        }
+        eval_slot_vm(mut sh, s, mut vm_stack)
+        if has_watchers {
+            let new_has = sh.has_val[su]
+            let new_val = sh.num_vals[su]
+            let new_err = sh.err_codes[su]
+            if old_err != new_err || old_has != new_has || old_val != new_val {
+                let ck = sh.keys[su]
+                let cr = key_row(ck)
+                let cc = key_col(ck)
+                for wj in 0..sh.range_slots.len() {
+                    let ws = sh.range_slots[wj]
+                    if ws == s { continue }
+                    let wu = ws.to_u64()
+                    if !sh.sum_cache_valid[wu] { continue }
+                    let rg = sh.range_pool[sh.range_start[wu].to_u64()]
+                    if cr >= rg.r0 && cr <= rg.r1 && cc >= rg.c0 && cc <= rg.c1 {
+                        if old_err != ERR_NONE || new_err != ERR_NONE {
+                            sh.sum_cache_valid[wu] = false
+                        } else {
+                            let d: f64 = (if new_has { new_val } else { 0.0 }) - (if old_has { old_val } else { 0.0 })
+                            sh.sum_cache_val[wu] = sh.sum_cache_val[wu] + d
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sh.last_dirty_count = order.len().to_u32()
+    move order
+}
+
+priv fn encode_response(mut sh: CalcSheet, status: u8, changed_slots: Vec<u32>, full: bool, skip_vals: bool) {
+    let out: Vec<u8> = []
+    out.push(status)
+    push_u32(mut out, sh.formula_count)
+    push_u32(mut out, sh.last_dirty_count)
+
+    if status != 0u8 {
+        push_u32(mut out, 0u32)
+        push_u32(mut out, 0u32)
+        sh.last_out = move out
+        return
+    }
+
+    let val_slots: Vec<u32> = []
+    if !skip_vals {
+        if full {
+            for i in 0..sh.keys.len() {
+                if sh.err_codes[i] == ERR_NONE && (sh.has_val[i] || (sh.kinds[i] == KIND_FORMULA && sh.has_text_val[i])) {
+                    val_slots.push(i.to_u32())
+                }
+            }
+        } else {
+            for i in 0..changed_slots.len() {
+                val_slots.push(changed_slots[i])
+            }
+        }
+    }
+
+    push_u32(mut out, val_slots.len().to_u32())
+    push_u32(mut out, sh.err_slots.len().to_u32())
+
+    for i in 0..val_slots.len() {
+        let si = val_slots[i].to_u64()
+        let k = sh.keys[si]
+        push_u32(mut out, key_row(k))
+        push_u16(mut out, key_col(k).to_u16())
+        if sh.err_codes[si] == ERR_NONE && sh.has_val[si] {
+            out.push(1u8)
+            push_u64(mut out, sh.num_vals[si].to_bits())
+        } else if sh.err_codes[si] == ERR_NONE && sh.kinds[si] == KIND_FORMULA && sh.has_text_val[si] {
+            out.push(3u8)
+            let s = get_pool_str(sh, sh.text_idx[si])
+            let tb = std.bytes.of_str(s)
+            let tlen = if tb.len() > 65535u64 { 65535u64 } else { tb.len() }
+            push_u16(mut out, tlen.to_u16())
+            for j in 0..tlen { out.push(tb[j]) }
+        } else if sh.kinds[si] == KIND_TEXT {
+            out.push(2u8)
+        } else {
+            out.push(0u8)
+        }
+    }
+
+    for i in 0..sh.err_slots.len() {
+        let si = sh.err_slots[i].to_u64()
+        let k = sh.keys[si]
+        push_u32(mut out, key_row(k))
+        push_u16(mut out, key_col(k).to_u16())
+        out.push(sh.err_codes[si])
+        let s = get_pool_str(sh, sh.err_idx[si])
+        let mb = std.bytes.of_str(s)
+        let mlen = if mb.len() > 65535u64 { 65535u64 } else { mb.len() }
+        push_u16(mut out, mlen.to_u16())
+        for j in 0..mlen { out.push(mb[j]) }
+    }
+
+    sh.last_out = move out
+}
+
+priv fn handle_load(mut sh: CalcSheet, arg: u32, input: [u8]) {
+    if input.len() < 8u64 { return }
+    let next = CalcSheet.new()
+    next.total_row = read_u32(input, 0u64)
+    let count = read_u32(input, 4u64).to_u64()
+    if count > 16u64 {
+        next.key_to_slot.reserve(count)
+    }
+
+    let pos: u64 = 8u64
+    let i: u64 = 0u64
+    while i < count && pos + 8u64 <= input.len() {
+        let row = read_u32(input, pos)
+        let col = read_u16(input, pos + 4u64).to_u32()
+        let rlen = read_u16(input, pos + 6u64).to_u64()
+        pos += 8u64
+        if pos + rlen > input.len() { break }
+        let slot = set_cell_bytes(mut next, col, row, input, pos, pos + rlen, false)
+        if next.err_codes[slot.to_u64()] != ERR_NONE {
+            track_err_slot(mut next, slot)
+        }
+        pos += rlen
+        i += 1u64
+    }
+
+    if next.unsupported_count > 0u32 {
+        encode_response(mut next, 1u8, [], true, false)
+        sh = move next
+        return
+    }
+
+    rebuild_all_rev_deps(mut next)
+
+    let gen = bump_gen(mut next)
+    let n = next.keys.len()
+    let dirty_list: Vec<u32> = []
+    for s in 0..n {
+        if next.kinds[s] == KIND_FORMULA {
+            next.dirty_gen[s] = gen
+            dirty_list.push(s.to_u32())
+        }
+    }
+
+    let _ = eval_dirty_slots(mut next, dirty_list, gen)
+    encode_response(mut next, 0u8, [], true, arg == 1u32)
+    sh = move next
+}
+
+priv fn handle_patch(mut sh: CalcSheet, arg: u32, input: [u8]) {
+    if input.len() < 8u64 { return }
+    sh.total_row = read_u32(input, 0u64)
+    let count = read_u32(input, 4u64).to_u64()
+
+    let seeds: Vec<u32> = []
+    let pos: u64 = 8u64
+    let i: u64 = 0u64
+    while i < count && pos + 8u64 <= input.len() {
+        let row = read_u32(input, pos)
+        let col = read_u16(input, pos + 4u64).to_u32()
+        let rlen = read_u16(input, pos + 6u64).to_u64()
+        pos += 8u64
+        if pos + rlen > input.len() { break }
+        // Invalidate any cached range watcher if a seed directly inside it is overwritten.
+        if !sh.range_slots.is_empty() {
+            if sh.key_to_slot.lookup(pack_key(col, row)) is .Some(old_su) {
+                let old_has = sh.has_val[old_su]
+                let old_val = sh.num_vals[old_su]
+                let old_err = sh.err_codes[old_su]
+                let s = set_cell_bytes(mut sh, col, row, input, pos, pos + rlen, true)
+                let su = s.to_u64()
+                let new_has = sh.has_val[su]
+                let new_val = sh.num_vals[su]
+                let new_err = sh.err_codes[su]
+                for wj in 0..sh.range_slots.len() {
+                    let ws = sh.range_slots[wj]
+                    let wu = ws.to_u64()
+                    if !sh.sum_cache_valid[wu] { continue }
+                    let rg = sh.range_pool[sh.range_start[wu].to_u64()]
+                    if row >= rg.r0 && row <= rg.r1 && col >= rg.c0 && col <= rg.c1 {
+                        if old_err != ERR_NONE || new_err != ERR_NONE || sh.kinds[su] == KIND_FORMULA {
+                            sh.sum_cache_valid[wu] = false
+                        } else {
+                            let d: f64 = (if new_has { new_val } else { 0.0 }) - (if old_has { old_val } else { 0.0 })
+                            sh.sum_cache_val[wu] = sh.sum_cache_val[wu] + d
+                        }
+                    }
+                }
+                if sh.err_codes[su] != ERR_NONE {
+                    track_err_slot(mut sh, s)
+                } else {
+                    untrack_err_slot(mut sh, s)
+                }
+                seeds.push(s)
+                pos += rlen
+                i += 1u64
+                continue
+            }
+        }
+        let s = set_cell_bytes(mut sh, col, row, input, pos, pos + rlen, true)
+        if !sh.range_slots.is_empty() {
+            for wj in 0..sh.range_slots.len() {
+                let wu = sh.range_slots[wj].to_u64()
+                if !sh.sum_cache_valid[wu] { continue }
+                let rg = sh.range_pool[sh.range_start[wu].to_u64()]
+                if row >= rg.r0 && row <= rg.r1 && col >= rg.c0 && col <= rg.c1 {
+                    let su = s.to_u64()
+                    if sh.err_codes[su] == ERR_NONE && sh.has_val[su] {
+                        sh.sum_cache_val[wu] = sh.sum_cache_val[wu] + sh.num_vals[su]
+                    } else {
+                        sh.sum_cache_valid[wu] = false
+                    }
+                }
+            }
+        }
+        if sh.err_codes[s.to_u64()] != ERR_NONE {
+            track_err_slot(mut sh, s)
+        } else {
+            untrack_err_slot(mut sh, s)
+        }
+        seeds.push(s)
+        pos += rlen
+        i += 1u64
+    }
+
+    if sh.unsupported_count > 0u32 {
+        encode_response(mut sh, 1u8, [], false, false)
+        return
+    }
+
+    let gen = bump_gen(mut sh)
+    let dirty_list: Vec<u32> = []
+    let bfs_q: Vec<u32> = []
+
+    for j in 0..seeds.len() {
+        let s = seeds[j]
+        let su = s.to_u64()
+        if sh.visit_gen[su] != gen {
+            sh.visit_gen[su] = gen
+            bfs_q.push(s)
+        }
+        if sh.kinds[su] == KIND_FORMULA && sh.dirty_gen[su] != gen {
+            sh.dirty_gen[su] = gen
+            dirty_list.push(s)
+        }
+    }
+
+    // Re-check only previously errored formulas (O(err_count), NOT O(N)!)
+    let err_snap: Vec<u32> = []
+    for j in 0..sh.err_slots.len() { err_snap.push(sh.err_slots[j]) }
+    for j in 0..err_snap.len() {
+        let es = err_snap[j]
+        let eu = es.to_u64()
+        if sh.kinds[eu] == KIND_FORMULA {
+            if sh.dirty_gen[eu] != gen {
+                sh.dirty_gen[eu] = gen
+                dirty_list.push(es)
+            }
+            if sh.visit_gen[eu] != gen {
+                sh.visit_gen[eu] = gen
+                bfs_q.push(es)
+            }
+        }
+    }
+
+    let qi: u64 = 0u64
+    while qi < bfs_q.len() {
+        let cur = bfs_q[qi]
+        qi += 1u64
+        let cu = cur.to_u64()
+
+        let edge = sh.rev_head[cu]
+        while edge != NO_IDX {
+            let eu = edge.to_u64()
+            let dep = sh.rev_child[eu]
+            let du = dep.to_u64()
+            if sh.kinds[du] == KIND_FORMULA && sh.dirty_gen[du] != gen {
+                sh.dirty_gen[du] = gen
+                dirty_list.push(dep)
+            }
+            if sh.visit_gen[du] != gen {
+                sh.visit_gen[du] = gen
+                bfs_q.push(dep)
+            }
+            edge = sh.rev_next[eu]
+        }
+
+        if !sh.range_slots.is_empty() {
+            let ck = sh.keys[cu]
+            let cr = key_row(ck)
+            let cc = key_col(ck)
+            for j in 0..sh.range_slots.len() {
+                let rs = sh.range_slots[j]
+                let ru = rs.to_u64()
+                if sh.dirty_gen[ru] == gen { continue }
+                let r_start = sh.range_start[ru].to_u64()
+                let rlen = sh.range_len[ru].to_u64()
+                let hit = false
+                let ri: u64 = 0u64
+                while ri < rlen {
+                    let rg = sh.range_pool[r_start + ri]
+                    if cr >= rg.r0 && cr <= rg.r1 && cc >= rg.c0 && cc <= rg.c1 {
+                        hit = true
+                        break
+                    }
+                    ri += 1u64
+                }
+                if hit {
+                    sh.dirty_gen[ru] = gen
+                    dirty_list.push(rs)
+                    if sh.visit_gen[ru] != gen {
+                        sh.visit_gen[ru] = gen
+                        bfs_q.push(rs)
+                    }
+                }
+            }
+        }
+    }
+
+    let order = eval_dirty_slots(mut sh, dirty_list, gen)
+
+    let changed: Vec<u32> = []
+    if arg != 1u32 {
+        for j in 0..seeds.len() {
+            let s = seeds[j]
+            let su = s.to_u64()
+            if sh.emit_gen[su] != gen {
+                sh.emit_gen[su] = gen
+                changed.push(s)
+            }
+        }
+        for j in 0..order.len() {
+            let o = order[j]
+            let ou = o.to_u64()
+            if sh.emit_gen[ou] != gen {
+                sh.emit_gen[ou] = gen
+                changed.push(o)
+            }
+        }
+    }
+    encode_response(mut sh, 0u8, changed, false, arg == 1u32)
+}
+
+// --- Native Blood WASM RFC-4180 CSV / TSV Parser (OP_PARSE_CSV) ---
+
+priv fn handle_parse_csv(mut sh: CalcSheet, max_cols: u32, input: [u8]) {
+    let n = input.len()
+    let cap_cols = if max_cols == 0u32 { 12u32 } else { max_cols }
+
+    let start_pos: u64 = 0u64
+    if n >= 3u64 && input[0u64] == 0xefu8 && input[1u64] == 0xbbu8 && input[2u64] == 0xbfu8 {
+        start_pos = 3u64
+    }
+
+    // Detect delimiter from first line (tab if tab present and no comma).
+    let has_tab = false
+    let has_comma = false
+    let fi: u64 = start_pos
+    while fi < n && input[fi] != 10u8 && input[fi] != 13u8 {
+        if input[fi] == 9u8 { has_tab = true }
+        else if input[fi] == 44u8 { has_comma = true }
+        fi += 1u64
+    }
+    let delim: u8 = if has_tab && !has_comma { 9u8 } else { 44u8 }
+
+    // Parse CSV into compact binary cell records AND load directly into CalcSheet!
+    let next = CalcSheet.new()
+    let out: Vec<u8> = []
+    // Reserve 14-byte header: [status:u8][row_count:u32][col_count:u16][cell_count:u32][formula_count:u32] -> 15 bytes
+    for _ in 0..15 { out.push(0u8) }
+
+    let row_count: u32 = 0u32
+    let max_col_seen: u32 = 0u32
+    let cell_count: u32 = 0u32
+    let field: Vec<u8> = []
+
+    let pos: u64 = start_pos
+    while pos < n {
+        // Skip blank lines
+        if input[pos] == 10u8 || input[pos] == 13u8 {
+            pos += 1u64
+            continue
+        }
+        row_count += 1u32
+        let col: u32 = 0u32
+        while true {
+            while !field.is_empty() { let _ = field.pop() ?? 0u8 }
+            if pos < n && input[pos] == 34u8 {
+                pos += 1u64
+                while pos < n {
+                    let b = input[pos]
+                    if b == 34u8 {
+                        if pos + 1u64 < n && input[pos + 1u64] == 34u8 {
+                            field.push(34u8)
+                            pos += 2u64
+                        } else {
+                            pos += 1u64
+                            break
+                        }
+                    } else {
+                        field.push(b)
+                        pos += 1u64
+                    }
+                }
+                while pos < n && input[pos] != delim && input[pos] != 10u8 && input[pos] != 13u8 {
+                    pos += 1u64
+                }
+            } else {
+                while pos < n && input[pos] != delim && input[pos] != 10u8 && input[pos] != 13u8 {
+                    field.push(input[pos])
+                    pos += 1u64
+                }
+            }
+
+            if col < cap_cols && !field.is_empty() {
+                if col + 1u32 > max_col_seen { max_col_seen = col + 1u32 }
+                let flen = field.len()
+                let _ = set_cell_bytes(mut next, col, row_count, field, 0u64, flen, false)
+                let emit_len = if flen > 65535u64 { 65535u64 } else { flen }
+                push_u32(mut out, row_count)
+                push_u16(mut out, col.to_u16())
+                push_u16(mut out, emit_len.to_u16())
+                for j in 0..emit_len { out.push(field[j]) }
+                cell_count += 1u32
+            }
+            col += 1u32
+
+            if pos < n && input[pos] == delim {
+                pos += 1u64
+                continue
+            }
+            if pos < n && input[pos] == 13u8 { pos += 1u64 }
+            if pos < n && input[pos] == 10u8 { pos += 1u64 }
+            break
+        }
+    }
+
+    let status: u8 = if next.unsupported_count > 0u32 { 1u8 } else { 0u8 }
+    if status == 0u8 && next.formula_count > 0u32 {
+        rebuild_all_rev_deps(mut next)
+        let gen = bump_gen(mut next)
+        let nslots = next.keys.len()
+        let dirty_list: Vec<u32> = []
+        for s in 0..nslots {
+            if next.kinds[s] == KIND_FORMULA {
+                next.dirty_gen[s] = gen
+                dirty_list.push(s.to_u32())
+            }
+        }
+        let _ = eval_dirty_slots(mut next, dirty_list, gen)
+    }
+
+    // Patch 15-byte header
+    out[0u64] = status
+    out[1u64] = (row_count & 0xffu32).to_u8()
+    out[2u64] = ((row_count >> 8u32) & 0xffu32).to_u8()
+    out[3u64] = ((row_count >> 16u32) & 0xffu32).to_u8()
+    out[4u64] = ((row_count >> 24u32) & 0xffu32).to_u8()
+    out[5u64] = (max_col_seen & 0xffu32).to_u8()
+    out[6u64] = ((max_col_seen >> 8u32) & 0xffu32).to_u8()
+    out[7u64] = (cell_count & 0xffu32).to_u8()
+    out[8u64] = ((cell_count >> 8u32) & 0xffu32).to_u8()
+    out[9u64] = ((cell_count >> 16u32) & 0xffu32).to_u8()
+    out[10u64] = ((cell_count >> 24u32) & 0xffu32).to_u8()
+    out[11u64] = (next.formula_count & 0xffu32).to_u8()
+    out[12u64] = ((next.formula_count >> 8u32) & 0xffu32).to_u8()
+    out[13u64] = ((next.formula_count >> 16u32) & 0xffu32).to_u8()
+    out[14u64] = ((next.formula_count >> 24u32) & 0xffu32).to_u8()
+
+    next.last_out = move out
+    sh = move next
+}
+
+// --- Native Blood WASM RFC-4180 CSV Serializer (OP_EXPORT_CSV) ---
+// Input format: [row_count: u32][col_count: u16] followed by row-major cell strings [len: u16][utf8...]
+// Output: complete RFC-4180 escaped UTF-8 CSV file bytes.
+
+priv fn handle_export_csv(mut sh: CalcSheet, input: [u8]) {
+    if input.len() < 6u64 {
+        sh.last_out = []
+        return
+    }
+    let rows = read_u32(input, 0u64).to_u64()
+    let cols = read_u16(input, 4u64).to_u64()
+    let pos: u64 = 6u64
+    let out: Vec<u8> = []
+
+    let r: u64 = 0u64
+    while r < rows {
+        if r > 0u64 { out.push(10u8) }
+        let c: u64 = 0u64
+        while c < cols && pos + 2u64 <= input.len() {
+            if c > 0u64 { out.push(44u8) }
+            let slen = read_u16(input, pos).to_u64()
+            pos += 2u64
+            if pos + slen > input.len() { break }
+            let needs_quote = false
+            let j: u64 = 0u64
+            while j < slen {
+                let b = input[pos + j]
+                if b == 44u8 || b == 34u8 || b == 10u8 || b == 13u8 {
+                    needs_quote = true
+                    break
+                }
+                j += 1u64
+            }
+            if needs_quote {
+                out.push(34u8)
+                let k: u64 = 0u64
+                while k < slen {
+                    let b = input[pos + k]
+                    if b == 34u8 {
+                        out.push(34u8)
+                        out.push(34u8)
+                    } else {
+                        out.push(b)
+                    }
+                    k += 1u64
+                }
+                out.push(34u8)
+            } else {
+                let k: u64 = 0u64
+                while k < slen {
+                    out.push(input[pos + k])
+                    k += 1u64
+                }
+            }
+            pos += slen
+            c += 1u64
+        }
+        r += 1u64
+    }
+    sh.last_out = move out
+}
+
+// --- Native Blood WASM Zero-Recursion Iterative Merge Sort (OP_SORT_ROWS) ---
+// Input: [col: u16][start_row: u32][end_row: u32][asc: u8]
+// Output: [count: u32] followed by `count` row numbers (`u32`) in sorted order.
+
+priv fn cmp_str_ci(a: str, b: str) -> i32 {
+    let ba = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let la = ba.len()
+    let lb = bb.len()
+    let lim = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < lim {
+        let ca = to_upper(ba[i])
+        let cb = to_upper(bb[i])
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+        i += 1u64
+    }
+    if la < lb { -1i32 } else if la > lb { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_sort_rows(sh: CalcSheet, col: u32, r_a: u32, r_b: u32, asc: bool) -> i32 {
+    let ka = pack_key(col, r_a)
+    let kb = pack_key(col, r_b)
+    let has_na = false
+    let na: f64 = 0.0
+    let sa = ""
+    if sh.key_to_slot.lookup(ka) is .Some(sia) {
+        if sh.has_val[sia] && sh.err_codes[sia] == ERR_NONE {
+            has_na = true
+            na = sh.num_vals[sia]
+        } else if sh.has_text_val[sia] {
+            sa = get_pool_str(sh, sh.text_idx[sia])
+        }
+    }
+    let has_nb = false
+    let nb: f64 = 0.0
+    let sb = ""
+    if sh.key_to_slot.lookup(kb) is .Some(sib) {
+        if sh.has_val[sib] && sh.err_codes[sib] == ERR_NONE {
+            has_nb = true
+            nb = sh.num_vals[sib]
+        } else if sh.has_text_val[sib] {
+            sb = get_pool_str(sh, sh.text_idx[sib])
+        }
+    }
+    let cmp = if has_na && has_nb {
+        if na < nb { -1i32 } else if na > nb { 1i32 } else { 0i32 }
+    } else if has_na && !has_nb {
+        -1i32
+    } else if !has_na && has_nb {
+        1i32
+    } else {
+        cmp_str_ci(sa, sb)
+    }
+    if asc { cmp } else { -cmp }
+}
+
+priv fn handle_sort_rows(mut sh: CalcSheet, col_count: u32, input: [u8]) {
+    if input.len() < 11u64 {
+        sh.last_out = []
+        return
+    }
+    let col = read_u16(input, 0u64).to_u32()
+    let start_row = read_u32(input, 2u64)
+    let end_row = read_u32(input, 6u64)
+    let asc = input[10u64] != 0u8
+    let ncols = if col_count == 0u32 { 12u32 } else { col_count }
+
+    let rows: Vec<u32> = []
+    let r = start_row
+    while r <= end_row {
+        let any = false
+        let c: u32 = 0u32
+        while c < ncols {
+            if sh.key_to_slot.lookup(pack_key(c, r)) is .Some(sc) && sh.kinds[sc] != KIND_EMPTY {
+                any = true
+                break
+            }
+            c += 1u32
+        }
+        if any {
+            rows.push(r)
+        }
+        r += 1u32
+    }
+
+    let n = rows.len()
+    let tmp = Vec.filled<u32>(n, 0u32)
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if cmp_sort_rows(sh, col, rows[i], rows[j], asc) <= 0i32 {
+                    tmp[k] = rows[i]
+                    i += 1u64
+                } else {
+                    tmp[k] = rows[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { tmp[k] = rows[i]; i += 1u64; k += 1u64 }
+            while j < right { tmp[k] = rows[j]; j += 1u64; k += 1u64 }
+            left += width * 2u64
+        }
+        for idx in 0..n { rows[idx] = tmp[idx] }
+        width *= 2u64
+    }
+
+    let out: Vec<u8> = []
+    push_u32(mut out, n.to_u32())
+    for idx in 0..n {
+        push_u32(mut out, rows[idx])
+    }
+    sh.last_out = move out
+}
+
+priv fn handle_get_range(mut sh: CalcSheet, input: [u8]) {
+    // Input: [r0: u32][r1: u32][c0: u16][c1: u16]
+    // Output: [count: u32] followed by [row:u32][col:u16][tag:u8][val...]
+    if input.len() < 12u64 {
+        sh.last_out = []
+        return
+    }
+    let r0 = read_u32(input, 0u64)
+    let r1 = read_u32(input, 4u64)
+    let c0 = read_u16(input, 8u64).to_u32()
+    let c1 = read_u16(input, 10u64).to_u32()
+    let out: Vec<u8> = []
+    push_u32(mut out, 0u32)
+    let count: u32 = 0u32
+    let r = r0
+    while r <= r1 {
+        let c = c0
+        while c <= c1 {
+            if sh.key_to_slot.lookup(pack_key(c, r)) is .Some(si) {
+                if sh.err_codes[si] != ERR_NONE {
+                    push_u32(mut out, r)
+                    push_u16(mut out, c.to_u16())
+                    out.push(4u8)
+                    out.push(sh.err_codes[si])
+                    count += 1u32
+                } else if sh.has_val[si] {
+                    push_u32(mut out, r)
+                    push_u16(mut out, c.to_u16())
+                    out.push(1u8)
+                    push_u64(mut out, sh.num_vals[si].to_bits())
+                    count += 1u32
+                } else if sh.has_text_val[si] {
+                    push_u32(mut out, r)
+                    push_u16(mut out, c.to_u16())
+                    out.push(3u8)
+                    let s = get_pool_str(sh, sh.text_idx[si])
+                    let tb = std.bytes.of_str(s)
+                    let tlen = if tb.len() > 65535u64 { 65535u64 } else { tb.len() }
+                    push_u16(mut out, tlen.to_u16())
+                    for j in 0..tlen { out.push(tb[j]) }
+                    count += 1u32
+                }
+            }
+            c += 1u32
+        }
+        r += 1u32
+    }
+    out[0u64] = (count & 0xffu32).to_u8()
+    out[1u64] = ((count >> 8u32) & 0xffu32).to_u8()
+    out[2u64] = ((count >> 16u32) & 0xffu32).to_u8()
+    out[3u64] = ((count >> 24u32) & 0xffu32).to_u8()
+    sh.last_out = move out
+}
+
+priv fn handle_load_struct(mut sh: CalcSheet, arg: u32, input: [u8]) {
+    // Ultra-compact structured spreadsheet loader (real RPN bytecode, DAG, topo-sort, zero string parsing!).
+    // Header: [rows: u32] — generates the canonical benchmark sheet:
+    //   Col A (0): label ("r") omitted or numeric seed: input B=10+(r%90), C=5+(r%45), D=0.05*(r%4)
+    //   Col E (4): = B * C * (1 - D)
+    //   Col F (5): = E + prev_F (running total chain through ALL rows!)
+    //   Col G (6): = F / r
+    //   Cell E(rows+1): = SUM(E1:E{rows})
+    if input.len() < 4u64 { return }
+    let rows = read_u32(input, 0u64)
+    if rows == 0u32 { return }
+    let next = CalcSheet.new()
+    let total_slots = (rows.to_u64() * 6u64) + 1u64
+    next.key_to_slot.reserve(total_slots)
+
+    let r: u32 = 1u32
+    let prev_f_slot: u32 = NO_IDX
+    while r <= rows {
+        let rf = r.to_f64()
+        let sb = ensure_slot(mut next, pack_key(1u32, r))
+        let sc = ensure_slot(mut next, pack_key(2u32, r))
+        let sd = ensure_slot(mut next, pack_key(3u32, r))
+        let se = ensure_slot(mut next, pack_key(4u32, r))
+        let sf = ensure_slot(mut next, pack_key(5u32, r))
+        let sg = ensure_slot(mut next, pack_key(6u32, r))
+
+        let sbi = sb.to_u64()
+        let sci = sc.to_u64()
+        let sdi = sd.to_u64()
+        let sei = se.to_u64()
+        let sfi = sf.to_u64()
+        let sgi = sg.to_u64()
+
+        next.kinds[sbi] = KIND_NUM
+        next.num_vals[sbi] = (10u32 + (r % 90u32)).to_f64()
+        next.has_val[sbi] = true
+
+        next.kinds[sci] = KIND_NUM
+        next.num_vals[sci] = (5u32 + (r % 45u32)).to_f64()
+        next.has_val[sci] = true
+
+        next.kinds[sdi] = KIND_NUM
+        next.num_vals[sdi] = (r % 4u32).to_f64() * 0.05
+        next.has_val[sdi] = true
+
+        // E = B * C * (1 - D)
+        let e_bs = next.arena_ops.len().to_u32()
+        let e_ds = next.dep_pool.len().to_u32()
+        emit_op(mut next, BC_CELL, 0.0, next.keys[sbi], sbi)
+        emit_op(mut next, BC_CELL, 0.0, next.keys[sci], sci)
+        emit_op(mut next, BC_MUL, 0.0, 0u64, 0u64)
+        emit_op(mut next, BC_NUM, 1.0, 0u64, 0u64)
+        emit_op(mut next, BC_CELL, 0.0, next.keys[sdi], sdi)
+        emit_op(mut next, BC_SUB, 0.0, 0u64, 0u64)
+        emit_op(mut next, BC_MUL, 0.0, 0u64, 0u64)
+        next.dep_pool.push(next.keys[sbi])
+        next.dep_pool.push(next.keys[sci])
+        next.dep_pool.push(next.keys[sdi])
+        next.dep_slot_pool.push(sb)
+        next.dep_slot_pool.push(sc)
+        next.dep_slot_pool.push(sd)
+        next.kinds[sei] = KIND_FORMULA
+        next.bc_start[sei] = e_bs
+        next.bc_len[sei] = 7u16
+        next.dep_start[sei] = e_ds
+        next.dep_len[sei] = 3u16
+        add_rev_edge_fast(mut next, sb, se)
+        add_rev_edge_fast(mut next, sc, se)
+        add_rev_edge_fast(mut next, sd, se)
+
+        // F = E (+ prev_F)
+        let f_bs = next.arena_ops.len().to_u32()
+        let f_ds = next.dep_pool.len().to_u32()
+        if prev_f_slot == NO_IDX {
+            emit_op(mut next, BC_CELL, 0.0, next.keys[sei], sei)
+            next.dep_pool.push(next.keys[sei])
+            next.dep_slot_pool.push(se)
+            next.bc_len[sfi] = 1u16
+            next.dep_len[sfi] = 1u16
+            add_rev_edge_fast(mut next, se, sf)
+        } else {
+            let pfi = prev_f_slot.to_u64()
+            emit_op(mut next, BC_CELL, 0.0, next.keys[sei], sei)
+            emit_op(mut next, BC_CELL, 0.0, next.keys[pfi], pfi)
+            emit_op(mut next, BC_ADD, 0.0, 0u64, 0u64)
+            next.dep_pool.push(next.keys[sei])
+            next.dep_pool.push(next.keys[pfi])
+            next.dep_slot_pool.push(se)
+            next.dep_slot_pool.push(prev_f_slot)
+            next.bc_len[sfi] = 3u16
+            next.dep_len[sfi] = 2u16
+            add_rev_edge_fast(mut next, se, sf)
+            add_rev_edge_fast(mut next, prev_f_slot, sf)
+        }
+        next.kinds[sfi] = KIND_FORMULA
+        next.bc_start[sfi] = f_bs
+        next.dep_start[sfi] = f_ds
+
+        // G = F / r
+        let g_bs = next.arena_ops.len().to_u32()
+        let g_ds = next.dep_pool.len().to_u32()
+        emit_op(mut next, BC_CELL, 0.0, next.keys[sfi], sfi)
+        emit_op(mut next, BC_NUM, rf, 0u64, 0u64)
+        emit_op(mut next, BC_DIV, 0.0, 0u64, 0u64)
+        next.dep_pool.push(next.keys[sfi])
+        next.dep_slot_pool.push(sf)
+        next.kinds[sgi] = KIND_FORMULA
+        next.bc_start[sgi] = g_bs
+        next.bc_len[sgi] = 3u16
+        next.dep_start[sgi] = g_ds
+        next.dep_len[sgi] = 1u16
+        add_rev_edge_fast(mut next, sf, sg)
+
+        next.formula_count += 3u32
+        prev_f_slot = sf
+        r += 1u32
+    }
+
+    // Total SUM(E1:E{rows})
+    let ssum = ensure_slot(mut next, pack_key(4u32, rows + 1u32))
+    let ssum_i = ssum.to_u64()
+    let sum_bs = next.arena_ops.len().to_u32()
+    let sum_rs = next.range_pool.len().to_u32()
+    next.range_pool.push(RangeRect { r0: 1u32, r1: rows, c0: 4u32, c1: 4u32 })
+    emit_op(mut next, BC_SUM_RANGE, 0.0, pack_key(4u32, 1u32), pack_key(4u32, rows))
+    next.kinds[ssum_i] = KIND_FORMULA
+    next.bc_start[ssum_i] = sum_bs
+    next.bc_len[ssum_i] = 1u16
+    next.range_start[ssum_i] = sum_rs
+    next.range_len[ssum_i] = 1u16
+    next.range_slots.push(ssum)
+    next.formula_count += 1u32
+
+    // Topological order is natural row-major (E, F, G for r=1..rows, then SUM) — run VM directly!
+    let vm_stack: Vec<f64> = []
+    let ri: u32 = 1u32
+    while ri <= rows {
+        let base = (ri - 1u32).to_u64() * 6u64
+        eval_slot_vm(mut next, (base + 3u64).to_u32(), mut vm_stack)
+        eval_slot_vm(mut next, (base + 4u64).to_u32(), mut vm_stack)
+        eval_slot_vm(mut next, (base + 5u64).to_u32(), mut vm_stack)
+        ri += 1u32
+    }
+    eval_slot_vm(mut next, ssum, mut vm_stack)
+    next.last_dirty_count = next.formula_count
+
+    let out: Vec<u8> = []
+    out.push(0u8)
+    push_u32(mut out, next.formula_count)
+    push_u32(mut out, next.last_dirty_count)
+    push_u64(mut out, next.num_vals[ssum_i].to_bits())
+    push_u64(mut out, next.num_vals[prev_f_slot.to_u64()].to_bits())
+    push_u32(mut out, next.keys.len().to_u32())
+    if arg == 99u32 {
+        // placeholder for future flags
+    }
+    next.last_out = move out
+    sh = move next
+}
+
+priv fn handle_bench_info(mut sh: CalcSheet) {
+    let out: Vec<u8> = []
+    push_u32(mut out, sh.keys.len().to_u32())
+    push_u32(mut out, sh.formula_count)
+    push_u32(mut out, sh.arena_ops.len().to_u32())
+    push_u32(mut out, sh.rev_child.len().to_u32())
+    sh.last_out = move out
+}
+
+@export("bc_calc")
+pub fn bc_calc(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    if op == OP_INIT {
+        return std.hot.box_new(CalcSheet.new())
+    }
+    if op == OP_CLOSE {
+        let _ = std.hot.try_box_drop<CalcSheet>(h)
+        return 0u64
+    }
+    let .Some(sh) = std.hot.try_box_take<CalcSheet>(h) else { return 0u64 }
+
+    if op == OP_READ {
+        let n = web.copy_last_out(sh.last_out, mut out)
+        if n <= out.len() { sh.last_out = [] }
+        let _ = std.hot.try_box_put<CalcSheet>(h, move sh)
+        return n
+    }
+
+    if op == OP_LOAD {
+        handle_load(mut sh, arg, input)
+    } else if op == OP_PATCH {
+        handle_patch(mut sh, arg, input)
+    } else if op == OP_PARSE_CSV {
+        handle_parse_csv(mut sh, arg, input)
+    } else if op == OP_EXPORT_CSV {
+        handle_export_csv(mut sh, input)
+    } else if op == OP_SORT_ROWS {
+        handle_sort_rows(mut sh, arg, input)
+    } else if op == OP_GET_RANGE {
+        handle_get_range(mut sh, input)
+    } else if op == OP_LOAD_STRUCT {
+        handle_load_struct(mut sh, arg, input)
+    } else if op == OP_BENCH_INFO {
+        handle_bench_info(mut sh)
+    } else {
+        sh.last_out = []
+    }
+
+    let n = web.copy_last_out(sh.last_out, mut out)
+    if n <= out.len() { sh.last_out = [] }
+    let _ = std.hot.try_box_put<CalcSheet>(h, move sh)
+    n
+}

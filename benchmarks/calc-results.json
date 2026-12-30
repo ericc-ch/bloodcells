@@ -1,0 +1,137 @@
+{
+  "timestamp": "2026-12-30T16:25:26.207Z",
+  "results": [
+    {
+      "engine": "Blood WASM (OP_LOAD_STRUCT)",
+      "rows": 50000,
+      "formulas": 150001,
+      "buildMs": 577.45,
+      "rootEditMs": 56.1,
+      "rootDirty": 100002,
+      "leafEditMs": 0.027,
+      "leafDirty": 4,
+      "memMB": 90.3,
+      "exact": true
+    },
+    {
+      "engine": "Blood WASM (text OP_LOAD)",
+      "rows": 50000,
+      "formulas": 150001,
+      "buildMs": 1092.7,
+      "rootEditMs": 23.31,
+      "rootDirty": 100002,
+      "leafEditMs": 0.029,
+      "leafDirty": 4,
+      "memMB": 98.6,
+      "exact": true
+    },
+    {
+      "engine": "Typed-Array JS (baseline)",
+      "rows": 50000,
+      "formulas": 150001,
+      "buildMs": 10.69,
+      "rootEditMs": 3.37,
+      "rootDirty": 100002,
+      "leafEditMs": 0.031,
+      "leafDirty": 4,
+      "memMB": 2.3,
+      "exact": true
+    },
+    {
+      "engine": "HyperFormula 4.0.0 (JS, maxRows: 50010)",
+      "rows": 50000,
+      "formulas": 150001,
+      "buildMs": 4616.04,
+      "rootEditMs": 1019.52,
+      "rootDirty": 100002,
+      "leafEditMs": 60.429,
+      "leafDirty": 4,
+      "memMB": 149.6,
+      "exact": true
+    },
+    {
+      "engine": "IronCalc 0.10.0 (Rust/WASM)",
+      "rows": 50000,
+      "skipped": true,
+      "reason": "timeout (>20s)"
+    },
+    {
+      "engine": "Blood WASM (OP_LOAD_STRUCT)",
+      "rows": 150000,
+      "formulas": 450001,
+      "buildMs": 1301.65,
+      "rootEditMs": 117.79,
+      "rootDirty": 300002,
+      "leafEditMs": 0.039,
+      "leafDirty": 4,
+      "memMB": 197.8,
+      "exact": true
+    },
+    {
+      "engine": "Blood WASM (text OP_LOAD)",
+      "rows": 150000,
+      "formulas": 450001,
+      "buildMs": 4179.05,
+      "rootEditMs": 116.81,
+      "rootDirty": 300002,
+      "leafEditMs": 0.177,
+      "leafDirty": 4,
+      "memMB": 221.9,
+      "exact": true
+    },
+    {
+      "engine": "Typed-Array JS (baseline)",
+      "rows": 150000,
+      "formulas": 450001,
+      "buildMs": 24.99,
+      "rootEditMs": 44.31,
+      "rootDirty": 300002,
+      "leafEditMs": 0.027,
+      "leafDirty": 4,
+      "memMB": 6.9,
+      "exact": true
+    },
+    {
+      "engine": "HyperFormula 4.0.0 (JS)",
+      "rows": 10000,
+      "formulas": 30001,
+      "buildMs": 1430.92,
+      "rootEditMs": 417.08,
+      "rootDirty": 20002,
+      "leafEditMs": 3.062,
+      "leafDirty": 4,
+      "memMB": 53.7,
+      "exact": true
+    },
+    {
+      "engine": "IronCalc 0.10.0 (Rust/WASM)",
+      "rows": 10000,
+      "skipped": true,
+      "reason": "timeout (>20s)"
+    },
+    {
+      "engine": "Blood WASM (OP_LOAD_STRUCT)",
+      "rows": 500000,
+      "formulas": 1500001,
+      "buildMs": 4754.35,
+      "rootEditMs": 365.28,
+      "rootDirty": 1000002,
+      "leafEditMs": 0.031,
+      "leafDirty": 4,
+      "memMB": 795.8,
+      "exact": true
+    },
+    {
+      "engine": "Typed-Array JS (baseline)",
+      "rows": 500000,
+      "formulas": 1500001,
+      "buildMs": 67.04,
+      "rootEditMs": 24.45,
+      "rootDirty": 1000002,
+      "leafEditMs": 0.028,
+      "leafDirty": 4,
+      "memMB": 22.9,
+      "exact": true
+    }
+  ]
+}

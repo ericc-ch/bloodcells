@@ -1,49 +1,61 @@
 # Upstream Issues & Limitations: `anomalyco/blood` & `anomalyco/blood-web`
 
-Issues observed while targeting `anomalyco/blood` (`v0.0.26`) and `anomalyco/blood-web` (`fe2e5533e2b62fe3bba2ee3dc16521279a2ce63a`) on Linux x86-64. Items below are scoped to upstream compiler/runtime/framework bugs and missing capabilities worth filing on GitHub.
+Upstream compiler, runtime, and framework bugs or missing capabilities observed while targeting `anomalyco/blood` (`v0.0.26`) and audited against `anomalyco/blood-web` (`fe2e553` / `7455e0e`) on Linux x86-64. Everything here is scoped to upstream GitHub issues (not application architecture).
 
 ---
 
 ## `anomalyco/blood` (`v0.0.26`)
 
 ### 1. Prebuilt Linux binary requires `x86-64-v3` without clear startup error
-- Prebuilt releases assume AVX2/BMI2/FMA/MOVBE unless `BLOOD_CPU=generic` is set. Older CPUs or virtualized CI/container runners hit illegal-instruction failures unless users know to override the env var.
+- Prebuilt releases assume AVX2/BMI2/FMA/MOVBE unless `BLOOD_CPU=generic` is set. Older CPUs or virtualized CI/container runners hit illegal-instruction failures with no actionable hint.
 
 ### 2. `wasm32-unknown-unknown` target requires Clang 16+ and `wasm-ld` with no fallback or actionable diagnostics
-- The Linux release cannot link WASM with system `gcc`/`ld`; environments without LLVM must install `clang` and `wasm-ld` separately and configure `BLOOD_CC` and `BLOOD_WASM_LD`.
+- The Linux release cannot link WASM with system `gcc`/`ld`; environments without LLVM must separately install `clang` and `wasm-ld` and configure `BLOOD_CC` and `BLOOD_WASM_LD`.
 
-### 3. `str` / `view str` ownership mismatch and closure borrow ergonomics
-- Calling `.to_owned()` on `str` fails with `no method .to_owned on str` (only defined on `view str`, whereas `str` uses `.clone()`).
+### 3. Recursion stack overflow in `0.0.26` leaves `std.hot` box handles silently dead
+- Deep recursion (~2,050 frames in WASM) overflows the call stack and leaves the active `std.hot` box handle permanently empty so subsequent calls silently return nothing (in `0.0.27` this is documented to trap on re-entry instead). Apps processing deep graphs (DAGs, ASTs) must use explicit iterative stacks rather than recursion.
+
+### 4. `str` / `view str` ownership mismatch, closure borrows, and untyped float literal inference
+- Calling `.to_owned()` on `str` fails with `no method .to_owned on str` (only defined on `view str`; `str` uses `.clone()`).
 - Capturing a `str` in a view event closure and passing it to a `move` enum constructor fails with `moved_read_param` unless manually cloned inside the closure.
-- Passing an interpolated string directly in `Attrs` (e.g. `key: "tab-${tab.id}"`) triggers `view_escapes` (`the view borrows local __fmt0 past its scope`); it must be bound to a local variable first.
+- Passing an interpolated string directly in `Attrs` (e.g., `key: "tab-${tab.id}"`) triggers `view_escapes` (`the view borrows local __fmt0 past its scope`); it must be bound to a local variable first.
+- Local float variables initialized with untyped literals (e.g. `let p = 1.0`) fail with `untyped_literal` / `type_mismatch: found ?1` even when later combined with explicit `f64` operands (`(b - 48u8).to_f64()` or returned as `Option<f64>`), requiring explicit `: f64` annotations on every accumulator.
+- Struct field defaults cannot call `@derive(Default)` trait methods (e.g. `pub grid: GridState = GridState.default()` fails with `field_default: a field or parameter default must be a closed value`); they must be wrapped in a plain helper `fn`.
 
-### 4. Confusing arity error for empty element bodies
+### 5. Confusing arity error for empty element bodies
 - Writing `v.div(class: "sep") {}` fails with `argument_arity_mismatch` instead of suggesting `v.leaf(...)` (the body closure expects `(mut View<M>) -> ()`).
 
-### 5. Local/vendored package deps still require `blood pkg lock`
-- Even when vendoring `pkg/web` locally, `blood check` refuses to run until `blood pkg lock` resolves transitive `Dep { source: .Blood }` entries (e.g., `motion`).
+### 6. Local/vendored package deps still require `blood pkg lock`
+- Even when vendoring `pkg/web` locally, `blood check` refuses to run until `blood pkg lock` resolves transitive `Dep { source: .Blood }` entries (e.g. `motion`).
+
+*(Note: compiler timeouts on very large ~5,000-line single functions are already tracked upstream in `anomalyco/blood#2668`; WASM threads are tracked in `#1754` / `#12208`.)*
 
 ---
 
-## `anomalyco/blood-web` (`fe2e5533e2b62fe3bba2ee3dc16521279a2ce63a`)
+## `anomalyco/blood-web` (audited against `7455e0e`)
 
-### 1. No custom JS-bridge capability or custom event channel for hybrid WASM+JS apps
-- `blood-web` islands compile with zero WASM imports and export only `bw_call`, with no general-purpose host call or custom event bridge. Apps needing browser APIs (`FileReader`, `Blob`, `Clipboard`, `DragEvent`, `getBoundingClientRect`, scroll offsets, etc.) have to hijack existing capabilities (like `Cmds.canvas2d` / `OP_CMD_CAP`) and hidden inputs to pass messages.
+### 1. `Cmds.fetch` leaks 5× response body size permanently in WASM memory + byte-by-byte input copy
+- Fetching large payloads into an island consumes ~5× the body size in WASM linear memory and never releases it (`10 MB` → `51 MB`, `100 MB` → `501 MB`, `400 MB` → `2,001 MB`, hitting wasm32's 4 GB ceiling around ~800 MB).
+- `dispatch_table` in `pkg/web/host.blood` copies the incoming buffer one byte at a time, amplifying main-thread freezes (`0.93 s` at 100 MB, `3.8 s` at 400 MB). No upstream issue filed yet.
 
-### 2. `web.Html` is sealed and there is no SVG / `createElementNS` helper
-- `web.Html { text: "<svg ...>" }` fails with `privacy_violation: priv struct literal is sealed to its own package and namespace`, and `View` lacks an SVG element constructor (`createElementNS`), preventing inline vector icons directly in Blood views.
+### 2. Live SSE bursts trigger unbatched full draw + diff + patch per event
+- Each incoming server-sent event runs a full WASM draw/diff/patch cycle with no microtask/frame coalescing (`1,000` events in one chunk = `1,005` WASM calls, `445 ms` on a 5,000-element page). Feature request: batch queued SSE/event bursts per animation frame or microtask.
 
-### 3. Missing DOM events in `EV_NAMES`
-- Built-in event bindings omit `scroll`, `dragover`/`drop`, `copy`/`paste`, `contextmenu`, and `resize`, and there is no API to read layout/scroll metrics (`scrollTop`, `clientHeight`). Virtualized scrolling, drag-and-drop file upload, and clipboard handling cannot be built purely in Blood WASM.
+### 3. `blood-boot.min.js` encapsulates `WebAssembly.Instance` and hides additional `@export` symbols
+- A Blood package can export both `bw_call` and custom `@export` entry points (e.g. `bc_calc`) in the same `.wasm` binary via `ffi.symbols`, but `blood-boot.min.js` keeps the instantiated `WebAssembly.Instance` private inside a closure with no host API to invoke sibling exports or share linear memory. Hybrid apps must instantiate the `.wasm` a second time (duplicating linear memory) or hijack `Cmds.canvas2d` + hidden `<input>` channels.
 
-### 4. JS runtime files are not shipped alongside `pkg/web`
-- Adding `pkg/web` does not provide `blood-boot.min.js`, `blood-motion.min.js`, or `blood-net.min.js`. They must be manually copied from the matching `blood-web/js/` commit and kept co-located because `blood-boot.min.js` dynamically imports `./blood-motion.min.js` and `./blood-net.min.js` by relative URL.
+### 4. Missing DOM events (`scroll`, `paste`, `drop`, `contextmenu`, `resize`), layout reads, and SVG elements
+- Checked against `7455e0e`: `dblclick` is now supported, but `EV_NAMES` still omits `scroll`, `dragover`/`drop`, `copy`/`paste`, `contextmenu`, and `resize`, and there is no API to read layout/scroll metrics (`scrollTop`, `clientHeight`) or construct SVG elements (`createElementNS`; `web.Html` is also sealed). Virtualized scrolling, clipboard TSV, custom context menus, drag-and-drop file upload, and inline SVG icons cannot be implemented purely in `blood-web`.
+- Downloading island-generated files (e.g. CSV export) is already tracked in open upstream issue `anomalyco/blood-web#38`.
 
-### 5. Positional diff replaces unkeyed imperative host siblings when conditional siblings toggle
-- Inserting an unkeyed conditional sibling (`if cond { v.div(...) }`) *before* an imperative host element (e.g. `<main id="...">` populated via `Cmds.canvas2d`) causes the reconciler to replace the host node on toggle, wiping out mounted children. Adding explicit `key:` attributes and keeping conditional overlays after the host node works around it.
+### 5. `dispatch_bare` (formerly `serve_lite`) still drops most `Cmds`
+- In `7455e0e`, `serve_lite` was renamed to `dispatch_bare` and now runs `on_mount`, but still silently ignores most side-effect commands (`Cmds.*`). Full `web.abi.serve` is required for real apps.
 
-### 6. `serve_lite` silently drops `on_mount` and most `Cmds`
-- Using `web.abi.serve_lite` instead of `web.abi.serve` ignores `on_mount` and most side-effect commands (`Cmds.*`). Switching to `web.abi.serve` works, producing a ~208 KB uncompressed `.wasm` (`--opt z --lto full`, before `wasm-opt`/brotli).
+### 6. JS runtime files are not shipped alongside `pkg/web`
+- Depending on `pkg/web` (cross-repo dependency `#39` is now closed) does not bundle `blood-boot.min.js`, `blood-motion.min.js`, or `blood-net.min.js`. They must still be manually copied from the matching `blood-web/js/` revision and co-located because `blood-boot.min.js` dynamically imports `./blood-motion.min.js` and `./blood-net.min.js` by relative URL.
 
-### 7. No bundler/Vite integration for `.blood` -> `.wasm`
-- Vite cannot compile `.blood` sources directly, so `.wasm` artifacts must be prebuilt via `blood build` and served as static files alongside `blood-*.min.js`.
+### 7. Positional diff replaces unkeyed imperative host siblings when conditional siblings toggle
+- Inserting an unkeyed conditional sibling (`if cond { v.div(...) }`) *before* an imperative host element (`Cmds.canvas2d` target) causes the reconciler to replace the host node on toggle, wiping mounted children. Keying the host and placing conditional overlays after it works around the issue.
+
+### 8. No bundler/Vite plugin for `.blood` → `.wasm`
+- Vite cannot compile `.blood` sources directly; `.wasm` artifacts must be prebuilt via `blood build` and served as static files alongside `blood-*.min.js`.

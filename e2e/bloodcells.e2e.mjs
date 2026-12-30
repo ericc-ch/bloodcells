@@ -1,6 +1,7 @@
 // High-level End-to-End & Stress Test Suite for Bloodcells (real headless Chromium via playwright-core).
 // Zero unit tests — every assertion drives the live app through real browser clicks, keystrokes,
-// pointer drags, file uploads, clipboard events, WASM blood-web v4 patches, and the Web Worker sandbox.
+// pointer drags on the HTML5 <canvas> grid, file uploads, clipboard events, WASM blood-web v4 patches,
+// the Web Worker sandbox, all 3 grid renderers (canvas / blood-bwc2 / dom), and the BCS1 sync-ready op log.
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -29,6 +30,68 @@ async function runCase(name, fn) {
   }
 }
 
+// Canvas-first UI helpers (drive real mouse coordinates against #bc-grid-canvas)
+async function cellRect(page, k) {
+  return page.evaluate((key) => window.__bloodcells.getCellRect(key), k);
+}
+
+async function cellText(page, k) {
+  return page.evaluate((key) => window.__bloodcells.getCellDisplayText(key), k);
+}
+
+async function waitCellText(page, k, expected, timeout = 5000) {
+  await page.waitForFunction(
+    ([key, exp]) => window.__bloodcells.getCellDisplayText(key) === exp,
+    [k, expected],
+    { timeout },
+  );
+}
+
+async function clickCell(page, k, opts = {}) {
+  const r = await cellRect(page, k);
+  assert.ok(r, `Cell rect should exist for ${k}`);
+  await page.mouse.click(r.x + r.w / 2, r.y + r.h / 2, opts);
+}
+
+async function dblClickCell(page, k) {
+  const r = await cellRect(page, k);
+  assert.ok(r, `Cell rect should exist for ${k}`);
+  await page.mouse.dblclick(r.x + r.w / 2, r.y + r.h / 2);
+}
+
+async function dragCells(page, fromKey, toKey, steps = 8) {
+  const a = await cellRect(page, fromKey);
+  const b = await cellRect(page, toKey);
+  assert.ok(a && b, `Cell rects should exist for drag ${fromKey} -> ${toKey}`);
+  await page.mouse.move(a.x + a.w / 2, a.y + a.h / 2);
+  await page.mouse.down();
+  await page.mouse.move(b.x + b.w / 2, b.y + b.h / 2, { steps });
+  await page.mouse.up();
+}
+
+async function switchRenderer(page, mode) {
+  const label =
+    mode === "dom"
+      ? "Grid: Keyed DOM"
+      : mode === "blood-bwc2"
+        ? "Grid: Blood BWC2 Canvas"
+        : "Grid: Canvas 2D";
+  await page.click('.bc-menu-btn:has-text("View")');
+  await page.click(`.bc-menu-item:has-text("${label}")`);
+  await page.waitForFunction(
+    (m) => {
+      if (m === "dom") {
+        return !!document.getElementById("bc-grid-layer") && !document.getElementById("bc-grid-canvas");
+      }
+      const cv = document.getElementById("bc-grid-canvas");
+      return !!cv && cv.dataset.renderer === m;
+    },
+    mode,
+    { timeout: 10000 },
+  );
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+}
+
 async function openFreshPage(browser) {
   const context = await browser.newContext({
     viewport: { width: 1280, height: 800 },
@@ -44,8 +107,9 @@ async function openFreshPage(browser) {
 
   await page.goto(BASE_URL, { waitUntil: "domcontentloaded" });
   await page.waitForSelector('#app[data-bw-hydrated="1"]', { timeout: 10000 });
+  await page.waitForSelector('#bc-grid-canvas[data-renderer="canvas"]', { timeout: 10000 });
   await page.waitForFunction(
-    () => document.querySelector('.bc-cell[data-cell="E2"]')?.textContent === "$5,184.00",
+    () => window.__bloodcells?.getCellDisplayText?.("E2") === "$5,184.00",
     null,
     { timeout: 10000 },
   );
@@ -61,8 +125,8 @@ async function main() {
   });
 
   try {
-    // 1. WASM Boot, Zero React, Design Fidelity & Live Dependency Highlights
-    await runCase("01. Boots zero-React Blood WASM island & renders Q4_Metrics DAG", async () => {
+    // 1. WASM Boot, Zero React, Canvas Default & Live Dependency Highlights
+    await runCase("01. Boots zero-React Blood WASM island on <canvas> default & renders Q4_Metrics DAG", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       try {
         const hasReact = await page.evaluate(() => Boolean(window.React || window.__REACT_DEVTOOLS_GLOBAL_HOOK__));
@@ -71,19 +135,26 @@ async function main() {
         assert.equal(await page.textContent(".bc-brand__doc"), "q4_saas_metrics.csv");
         assert.equal(await page.textContent(".bc-name-box"), "E2");
         assert.equal(await page.inputValue("#bc-formula-input"), 'cell("B2") * cell("C2") * (1 - cell("D2"))');
-        assert.equal(await page.textContent('.bc-cell[data-cell="E2"]'), "$5,184.00");
-        assert.equal(await page.textContent('.bc-cell[data-cell="E12"]'), "$57,538.20");
+        assert.equal(await cellText(page, "E2"), "$5,184.00");
+        assert.equal(await cellText(page, "E12"), "$57,538.20");
         assert.match(await page.textContent(".bc-status"), /sum \$57,538\.20\s+avg \$5,753\.82\s+count 10/);
 
-        // Dependency highlights on B2 (blue), C2 (amber), D2 (grey)
-        const refBgs = await page.evaluate(() => ({
-          B2: getComputedStyle(document.querySelector('.bc-cell[data-cell="B2"]')).backgroundColor,
-          C2: getComputedStyle(document.querySelector('.bc-cell[data-cell="C2"]')).backgroundColor,
-          D2: getComputedStyle(document.querySelector('.bc-cell[data-cell="D2"]')).backgroundColor,
+        // Default renderer is <canvas> with zero DOM row/cell nodes
+        const gridStats = await page.evaluate(() => ({
+          mode: window.__bloodcells.getRendererMode(),
+          hasCanvas: !!document.getElementById("bc-grid-canvas"),
+          rowNodes: document.querySelectorAll(".bc-row").length,
+          cellNodes: document.querySelectorAll(".bc-cell").length,
+          refs: Array.from(window.__bloodcells.getActiveRefs().map.entries()).map(([k, v]) => [k, v.bg]),
         }));
-        assert.equal(refBgs.B2, "rgb(239, 246, 255)");
-        assert.equal(refBgs.C2, "rgb(255, 251, 235)");
-        assert.equal(refBgs.D2, "rgb(232, 232, 232)");
+        assert.equal(gridStats.mode, "canvas");
+        assert.equal(gridStats.hasCanvas, true);
+        assert.equal(gridStats.rowNodes, 0);
+        assert.equal(gridStats.cellNodes, 0);
+        const refMap = Object.fromEntries(gridStats.refs);
+        assert.equal(refMap.B2, "#EFF6FF");
+        assert.equal(refMap.C2, "#FFFBEB");
+        assert.equal(refMap.D2, "#E8E8E8");
         assert.deepEqual(consoleErrors, []);
         assert.deepEqual(pageErrors, []);
       } finally {
@@ -91,51 +162,36 @@ async function main() {
       }
     });
 
-    // 2. Formula Bar Edit, Inline Double-Click Edit, Keyboard Nav, Undo/Redo
+    // 2. Formula Bar Edit, Inline Double-Click Edit on Canvas, Keyboard Nav, Undo/Redo
     await runCase("02. Formula bar commit, inline edit, keyboard navigation, and Ctrl+Z/Ctrl+Y", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       try {
-        // Click B2 -> edit via formula bar -> Enter
-        await page.click('.bc-cell[data-cell="B2"]');
+        await clickCell(page, "B2");
         assert.equal(await page.textContent(".bc-name-box"), "B2");
         await page.fill("#bc-formula-input", "100");
         await page.press("#bc-formula-input", "Enter");
 
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E2"]')?.textContent === "$10,800.00",
-          { timeout: 5000 },
-        );
-        assert.equal(await page.textContent('.bc-cell[data-cell="E12"]'), "$63,154.20");
+        await waitCellText(page, "E2", "$10,800.00");
+        assert.equal(await cellText(page, "E12"), "$63,154.20");
         assert.match(await page.textContent(".bc-status"), /sum \$63,154\.20/);
 
-        // Blur formula bar, navigate with arrows, double-click C2 inline edit
-        await page.click('.bc-cell[data-cell="C2"]');
-        await page.dblclick('.bc-cell[data-cell="C2"]');
+        // Double-click C2 on canvas -> positioned .bc-cell-editor overlay
+        await clickCell(page, "C2");
+        await dblClickCell(page, "C2");
+        await page.waitForSelector(".bc-cell-editor");
         await page.fill(".bc-cell-editor", "200");
         await page.press(".bc-cell-editor", "Enter");
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E2"]')?.textContent === "$18,000.00",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "E2", "$18,000.00");
 
         // Undo twice via toolbar WASM button + keyboard Ctrl+Z
         await page.click('button[aria-label="Undo"]');
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E2"]')?.textContent === "$10,800.00",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "E2", "$10,800.00");
         await page.keyboard.press("Control+z");
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E2"]')?.textContent === "$5,184.00",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "E2", "$5,184.00");
 
         // Redo via Ctrl+Y
         await page.keyboard.press("Control+y");
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E2"]')?.textContent === "$10,800.00",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "E2", "$10,800.00");
         assert.deepEqual(consoleErrors, []);
         assert.deepEqual(pageErrors, []);
       } finally {
@@ -143,57 +199,47 @@ async function main() {
       }
     });
 
-    // 3. Errors & Fill Handle Demo + Real Fill Handle Pointer Drag
+    // 3. Errors & Fill Handle Demo + Real Fill Handle Pointer Drag on Canvas
     await runCase("03. Errors demo (#CYCLE!, #NO_EXCEL), Revert/Replace actions, and Fill Handle drag", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       try {
-        // Open View menu in Blood WASM and trigger Errors demo
         await page.click('.bc-menu-btn:has-text("View")');
         await page.click('.bc-menu-item:has-text("Errors & Fill Handle")');
 
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E3"]')?.textContent === "#CYCLE!",
-          { timeout: 5000 },
-        );
-        assert.equal(await page.textContent('.bc-cell[data-cell="F8"]'), "#NO_EXCEL");
+        await waitCellText(page, "E3", "#CYCLE!");
+        assert.equal(await cellText(page, "F8"), "#NO_EXCEL");
         assert.equal(await page.locator(".bc-popover").count(), 2);
         assert.match(await page.textContent(".bc-status"), /recalc paused on E3/);
 
-        // Click "Revert cell" on #CYCLE! popover & "Replace with JS" on #NO_EXCEL popover
         await page.click('.bc-popover.is-cycle button:has-text("Revert cell")');
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E3"]')?.textContent === "$9,690.00",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "E3", "$9,690.00");
         await page.click('.bc-popover.is-excel button:has-text("Replace with JS")');
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="F8"]')?.textContent === "$57,538.20",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "F8", "$57,538.20");
         assert.equal(await page.locator(".bc-popover").count(), 0);
 
-        // Now test real pointer-drag Fill Handle: clear E7..E9, select E6, drag knob down to E9!
+        // Clear E7..E9, select E6, drag canvas overlay fill knob down to E9
         for (const k of ["E7", "E8", "E9"]) {
-          await page.click(`.bc-cell[data-cell="${k}"]`);
+          await clickCell(page, k);
           await page.keyboard.press("Delete");
         }
-        await page.waitForFunction(() => document.querySelector('.bc-cell[data-cell="E7"]')?.textContent === "");
+        await waitCellText(page, "E7", "");
 
-        await page.click('.bc-cell[data-cell="E6"]');
-        const knob = await page.locator('.bc-cell[data-cell="E6"] .bc-fill-knob').boundingBox();
-        const target = await page.locator('.bc-cell[data-cell="E9"]').boundingBox();
+        await clickCell(page, "E6");
+        const knob = await page.locator(".bc-fill-knob").boundingBox();
+        const target = await cellRect(page, "E9");
         assert.ok(knob && target, "Fill knob and target cell bounds should exist");
 
         await page.mouse.move(knob.x + knob.width / 2, knob.y + knob.height / 2);
         await page.mouse.down();
-        await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 10 });
+        await page.mouse.move(target.x + target.w / 2, target.y + target.h / 2, { steps: 10 });
         await page.mouse.up();
 
         await page.waitForFunction(
           () =>
-            document.querySelector('.bc-cell[data-cell="E7"]')?.textContent === "$7,654.40" &&
-            document.querySelector('.bc-cell[data-cell="E8"]')?.textContent === "$3,648.00" &&
-            document.querySelector('.bc-cell[data-cell="E9"]')?.textContent === "$3,240.00",
+            window.__bloodcells.getCellDisplayText("E7") === "$7,654.40" &&
+            window.__bloodcells.getCellDisplayText("E8") === "$3,648.00" &&
+            window.__bloodcells.getCellDisplayText("E9") === "$3,240.00",
+          null,
           { timeout: 5000 },
         );
         assert.deepEqual(consoleErrors, []);
@@ -213,55 +259,37 @@ async function main() {
           route.fulfill({ status: 200, body: "nope" });
         });
 
-        // Verify browser-enforced sandboxed iframe (opaque null origin, no allow-same-origin)
         const sandboxAttr = await page.getAttribute("#bc-formula-sandbox", "sandbox");
         assert.equal(sandboxAttr, "allow-scripts", "Sandbox iframe must only grant allow-scripts");
 
-        // Attempt 1: Access document / window / fetch / origin directly
-        await page.click('.bc-cell[data-cell="A13"]');
+        await clickCell(page, "A13");
         await page.fill("#bc-formula-input", '(() => location.origin + ":" + typeof document + ":" + typeof window + ":" + typeof fetch + ":" + typeof XMLHttpRequest)()');
         await page.press("#bc-formula-input", "Enter");
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="A13"]')?.textContent === "null:undefined:undefined:undefined:undefined",
-          null,
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "A13", "null:undefined:undefined:undefined:undefined");
 
-        // Attempt 2: Prototype/constructor sandbox escape trying to call self.fetch or mutate host
-        await page.click('.bc-cell[data-cell="B13"]');
+        await clickCell(page, "B13");
         await page.fill(
           "#bc-formula-input",
           '(() => { const g = ({}).constructor.constructor("return this")(); return typeof g.fetch + ":" + typeof g.XMLHttpRequest + ":" + typeof g.WebSocket + ":" + typeof g.importScripts + ":" + typeof g.document; })()',
         );
         await page.press("#bc-formula-input", "Enter");
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="B13"]')?.textContent === "undefined:undefined:undefined:undefined:undefined",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "B13", "undefined:undefined:undefined:undefined:undefined");
         assert.equal(externalFetchHit, false, "Sandboxed formula must never trigger network fetches");
 
-        // Attempt 3: Infinite loop DoS -> must be terminated within ~350ms -> #TIMEOUT! and UI stays alive!
-        await page.click('.bc-cell[data-cell="C13"]');
+        await clickCell(page, "C13");
         await page.fill("#bc-formula-input", "(() => { while (true) {} })()");
         const t0 = performance.now();
         await page.press("#bc-formula-input", "Enter");
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="C13"]')?.textContent === "#TIMEOUT!",
-          { timeout: 3000 },
-        );
+        await waitCellText(page, "C13", "#TIMEOUT!", 3000);
         const killMs = performance.now() - t0;
         assert.ok(killMs < 2000, `Watchdog should terminate infinite loop quickly (took ${killMs.toFixed(0)}ms)`);
 
-        // Confirm fresh worker recovers immediately after clearing C13 and editing B2
-        await page.click('.bc-cell[data-cell="C13"]');
+        await clickCell(page, "C13");
         await page.keyboard.press("Delete");
-        await page.click('.bc-cell[data-cell="B2"]');
+        await clickCell(page, "B2");
         await page.fill("#bc-formula-input", "50");
         await page.press("#bc-formula-input", "Enter");
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E2"]')?.textContent === "$5,400.00",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "E2", "$5,400.00");
         assert.deepEqual(consoleErrors, []);
         assert.deepEqual(pageErrors, []);
       } finally {
@@ -269,7 +297,7 @@ async function main() {
       }
     });
 
-    // 5. Real CSV Upload, CSV Export Download, Sheet Tabs & Toolbar Formatting
+    // 5. Real CSV Upload, CSV Export Download, Sheet Tabs & Live Formula
     await runCase("05. Real CSV file upload, CSV download export, tabs, sort, filter & formatting", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       const tmpCsv = path.join(os.tmpdir(), `bloodcells_e2e_${Date.now()}.csv`);
@@ -278,7 +306,6 @@ async function main() {
         "Account,Seats,Unit price,Discount,Net MRR\nAlpha Corp,10,50,0,500\nBeta Inc,25,80,0.1,1800\nGamma LLC,40,100,0.2,3200\n",
       );
       try {
-        // Test Export CSV real browser download
         const [download] = await Promise.all([
           page.waitForEvent("download"),
           page.click('.bc-tb-export:has-text("Export CSV")'),
@@ -286,41 +313,28 @@ async function main() {
         assert.equal(download.suggestedFilename(), "Q4_Metrics.csv");
         const dlPath = await download.path();
         const dlContent = fs.readFileSync(dlPath, "utf8");
-        assert.ok(dlContent.includes("Northstar Labs"), "Exported CSV should contain Northstar Labs");
-        assert.ok(dlContent.includes("$5,184.00"), "Exported CSV should contain computed MRR");
+        assert.ok(dlContent.includes("Northstar Labs"));
+        assert.ok(dlContent.includes("$5,184.00"));
 
-        // Switch to Cohorts tab and back to Raw_Import
         await page.click('.bc-tab:has-text("Cohorts")');
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="A2"]')?.textContent === "2025-Q1",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "A2", "2025-Q1");
 
         await page.click('.bc-tab:has-text("Raw_Import")');
         await page.waitForSelector(".bc-import-card");
 
-        // Real file upload through Choose file button
         const [chooser] = await Promise.all([
           page.waitForEvent("filechooser"),
           page.click("#bc-choose-file"),
         ]);
         await chooser.setFiles(tmpCsv);
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="A2"]')?.textContent === "Alpha Corp",
-          { timeout: 5000 },
-        );
-        assert.equal(await page.textContent('.bc-cell[data-cell="E4"]'), "3200");
+        await waitCellText(page, "A2", "Alpha Corp");
+        assert.equal(await cellText(page, "E4"), "3200");
 
-        // Write a live JS formula referencing imported rows
-        await page.click('.bc-cell[data-cell="E5"]');
+        await clickCell(page, "E5");
         await page.fill("#bc-formula-input", 'range("E2:E4").reduce((a, b) => a + b, 0)');
         await page.press("#bc-formula-input", "Enter");
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E5"]')?.textContent === "5500",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "E5", "5500");
 
-        // Add new sheet via + button in Blood WASM
         await page.click(".bc-tab-add");
         await page.waitForSelector('.bc-tab:has-text("Sheet4")');
         assert.deepEqual(consoleErrors, []);
@@ -331,8 +345,8 @@ async function main() {
       }
     });
 
-    // 6. STRESS TEST 1: 50,000-Row Virtualized Grid Scroll Thrashing
-    await runCase("06. STRESS: 50,000-row virtualized grid rapid scroll (bounded DOM < 300 cells)", async () => {
+    // 6. STRESS TEST 1: 50,000-Row Virtualized Canvas Grid Scroll Thrashing
+    await runCase("06. STRESS: 50,000-row virtualized <canvas> grid rapid scroll (0 DOM cell nodes)", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       try {
         await page.click('.bc-tab:has-text("Raw_Import")');
@@ -342,36 +356,32 @@ async function main() {
           () => document.querySelector(".bc-row-meta")?.textContent === "50,000 rows",
           { timeout: 5000 },
         );
-        // Verify formatted currency is preserved on row 2
-        assert.match(await page.textContent('.bc-cell[data-cell="E2"]'), /^\$/);
+        assert.match(await cellText(page, "E2"), /^\$/);
 
-        // Rapidly jump across 50,000 rows and assert virtualized DOM never explodes
         const checkpoints = [0, 320000, 800000, 1599000, 500000, 0];
-        let maxRenderedCells = 0;
         for (const top of checkpoints) {
-          await page.evaluate((y) => {
+          const stats = await page.evaluate((y) => {
             const sc = document.querySelector(".bc-scroller");
             sc.scrollTop = y;
-            sc.dispatchEvent(new Event("scroll"));
+            window.__bloodcells.renderGridRowsOnly();
+            return {
+              cellNodes: document.querySelectorAll(".bc-cell").length,
+              rowNodes: document.querySelectorAll(".bc-row").length,
+              visibleStart: window.__bloodcells.visibleStartRow,
+            };
           }, top);
-          await page.waitForTimeout(30);
-          const count = await page.locator(".bc-cell").count();
-          if (count > maxRenderedCells) maxRenderedCells = count;
-          assert.ok(count > 0 && count < 320, `Expected bounded virtualized cell count, got ${count} at scrollTop=${top}`);
+          assert.equal(stats.cellNodes, 0, "Canvas mode must create 0 DOM .bc-cell nodes");
+          assert.equal(stats.rowNodes, 0, "Canvas mode must create 0 DOM .bc-row nodes");
+          assert.ok(stats.visibleStart >= 1);
         }
 
-        // Scroll right to bottom (~row 49,990+) and verify real row numbers rendered
-        await page.evaluate(() => {
+        const bottomRow = await page.evaluate(() => {
           const sc = document.querySelector(".bc-scroller");
           sc.scrollTop = sc.scrollHeight;
-          sc.dispatchEvent(new Event("scroll"));
+          window.__bloodcells.renderGridRowsOnly();
+          return window.__bloodcells.visibleStartRow + window.__bloodcells.visibleRowsCount - 1;
         });
-        await page.waitForTimeout(60);
-        const lastRowNum = await page.evaluate(() => {
-          const hdrs = Array.from(document.querySelectorAll(".bc-row-hdr")).map((el) => Number(el.textContent));
-          return Math.max(...hdrs);
-        });
-        assert.ok(lastRowNum >= 49990, `Expected bottom row >= 49990, got ${lastRowNum}`);
+        assert.ok(bottomRow >= 49990, `Expected bottom row >= 49990, got ${bottomRow}`);
         assert.deepEqual(consoleErrors, []);
         assert.deepEqual(pageErrors, []);
       } finally {
@@ -389,7 +399,6 @@ async function main() {
       }
       fs.writeFileSync(bigCsv, lines.join("\n"));
       try {
-        // Part A: Build a 120-cell deep formula dependency chain A1 -> A2 -> ... -> A120 in a new sheet
         await page.click(".bc-tab-add");
         await page.waitForSelector('.bc-tab:has-text("Sheet4")');
         const chainMs = await page.evaluate(async () => {
@@ -405,17 +414,15 @@ async function main() {
           await eng.recalc(sh);
           return { ms: performance.now() - t0, a120: sh.evalCache.get("A120"), errs: sh.errors.size };
         });
-        assert.equal(chainMs.a120, 120, "120-deep chain A120 must equal 120");
+        assert.equal(chainMs.a120, 120);
         assert.equal(chainMs.errs, 0);
         assert.ok(chainMs.ms < 300, `120-deep DAG should recalc in <300ms (got ${chainMs.ms.toFixed(1)}ms)`);
 
-        // Mutate A1 to 1000 via formula bar and assert A120 cascades to 1119
-        await page.click('.bc-cell[data-cell="A1"]');
+        await clickCell(page, "A1");
         await page.fill("#bc-formula-input", "1000");
         await page.press("#bc-formula-input", "Enter");
         await page.waitForFunction(() => window.__bloodcells.sheet.evalCache.get("A120") === 1119, { timeout: 5000 });
 
-        // Part B: Upload 2,500-row CSV via real file chooser & sum all 2,500 rows with JS range()
         await page.click('.bc-tab:has-text("Raw_Import")');
         await page.waitForSelector("#bc-choose-file");
         const [chooser] = await Promise.all([
@@ -423,19 +430,12 @@ async function main() {
           page.click("#bc-choose-file"),
         ]);
         await chooser.setFiles(bigCsv);
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="A2"]')?.textContent === "Org_1",
-          { timeout: 10000 },
-        );
+        await waitCellText(page, "A2", "Org_1", 10000);
 
-        await page.click('.bc-cell[data-cell="F2"]');
+        await clickCell(page, "F2");
         await page.fill("#bc-formula-input", 'range("E2:E2501").reduce((a, b) => a + b, 0)');
         await page.press("#bc-formula-input", "Enter");
-        // Sum of (10 + (i % 50)) * 100 for i=1..2500: each block of 50 sums to (50*10 + 49*50/2)*100 = 172500; *50 blocks = 8,625,000
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="F2"]')?.textContent === "8625000",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "F2", "8625000");
         assert.deepEqual(consoleErrors, []);
         assert.deepEqual(pageErrors, []);
       } finally {
@@ -444,21 +444,17 @@ async function main() {
       }
     });
 
-    // 8. STRESS TEST 3: Rapid Edit + Menu Toggle + Tab Switch + Undo/Redo Churn (Zero WASM Traps)
+    // 8. STRESS TEST 3: Rapid Edit + Menu Toggle + Tab Switch + Undo/Redo Churn
     await runCase("08. STRESS: 30 rapid edits, menu toggles, tab switches & full undo/redo rollback", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       try {
         for (let i = 1; i <= 15; i++) {
-          await page.click('.bc-cell[data-cell="B2"]');
+          await clickCell(page, "B2");
           await page.fill("#bc-formula-input", String(48 + i));
           await page.press("#bc-formula-input", "Enter");
         }
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E2"]')?.textContent === "$6,804.00",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "E2", "$6,804.00");
 
-        // Rapid menu open/close + tab switches to stress Blood WASM BWOP reconciler
         for (const menu of ["File", "Edit", "View", "Data", "Help"]) {
           await page.click(`.bc-menu-btn:has-text("${menu}")`);
           assert.ok((await page.locator(".bc-menu-item").count()) >= 3, `${menu} menu must open`);
@@ -469,20 +465,13 @@ async function main() {
         for (const tab of ["Cohorts", "Raw_Import", "Q4_Metrics", "Cohorts", "Q4_Metrics"]) {
           await page.click(`.bc-tab:has-text("${tab}")`);
         }
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E2"]')?.textContent === "$6,804.00",
-          { timeout: 5000 },
-        );
+        await waitCellText(page, "E2", "$6,804.00");
 
-        // Undo all 15 edits back to original $5,184.00
         for (let i = 0; i < 15; i++) {
           await page.click('button[aria-label="Undo"]');
         }
-        await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="E2"]')?.textContent === "$5,184.00",
-          { timeout: 5000 },
-        );
-        assert.equal(await page.textContent('.bc-cell[data-cell="E12"]'), "$57,538.20");
+        await waitCellText(page, "E2", "$5,184.00");
+        assert.equal(await cellText(page, "E12"), "$57,538.20");
         assert.deepEqual(consoleErrors, []);
         assert.deepEqual(pageErrors, []);
       } finally {
@@ -490,8 +479,8 @@ async function main() {
       }
     });
 
-    // 9. STRESS TEST 4: 500,000-Row Virtualized Grid (16M px scrollHeight) + Sparse 500k Range Formula
-    await runCase("09. STRESS: 500,000-row grid scroll (16M px), pixel alignment & sparse 500k range()", async () => {
+    // 9. STRESS TEST 4: 500,000-Row Virtualized Canvas Grid (16M px scrollHeight) + Sparse 500k Range Formula
+    await runCase("09. STRESS: 500,000-row <canvas> scroll (16M px) & sparse 500k range()", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       try {
         const res = await page.evaluate(async () => {
@@ -513,16 +502,10 @@ async function main() {
             if (count > maxRenderedCells) maxRenderedCells = count;
           }
 
-          // Jump to absolute bottom (row 500,000) and verify exact pixel alignment
           sc.scrollTop = sc.scrollHeight;
           eng.renderGridRowsOnly();
-          const scRect = sc.getBoundingClientRect();
-          const hdrRect = document.querySelector(".bc-col-hdr-row")?.getBoundingClientRect();
-          const lastRowEl = document.querySelector(".bc-row:last-child");
-          const lastRowRect = lastRowEl?.getBoundingClientRect();
-          const hdrs = Array.from(document.querySelectorAll(".bc-row-hdr")).map((el) => Number(el.textContent));
+          const maxRow = eng.visibleStartRow + eng.visibleRowsCount - 1;
 
-          // Sparse formula across 500,000 rows + direct edit at row 500,000
           sh.cells.set("E2", "1250");
           sh.cells.set("B500000", "40");
           sh.cells.set("E500000", 'cell("B500000") * 100');
@@ -535,9 +518,7 @@ async function main() {
             rowMeta: document.querySelector(".bc-row-meta")?.textContent,
             scrollHeight: sc.scrollHeight,
             maxRenderedCells,
-            maxRow: Math.max(...hdrs),
-            hdrTopOffset: hdrRect ? hdrRect.top - scRect.top : null,
-            lastRowBottomOffset: lastRowRect ? lastRowRect.bottom - scRect.bottom : null,
+            maxRow,
             e500k: sh.evalCache.get("E500000"),
             f2Sum: sh.evalCache.get("F2"),
             errCount: sh.errors.size,
@@ -547,15 +528,13 @@ async function main() {
 
         assert.equal(res.rowMeta, "500,000 rows");
         assert.equal(res.scrollHeight, 16000028);
-        assert.ok(res.maxRenderedCells > 0 && res.maxRenderedCells < 320, `Expected <320 cells, got ${res.maxRenderedCells}`);
+        assert.equal(res.maxRenderedCells, 0);
         assert.equal(res.maxRow, 500000);
-        assert.equal(res.hdrTopOffset, 0, `Sticky header drifted: ${res.hdrTopOffset}px`);
-        assert.equal(res.lastRowBottomOffset, 0, `Bottom row misaligned: ${res.lastRowBottomOffset}px`);
         assert.equal(res.errCount, 0);
         assert.equal(res.e500k, 4000);
         assert.equal(res.f2Sum, 5250);
         assert.ok(res.evalMs < 300, `Expected sparse 500k range eval <300ms, got ${res.evalMs}ms`);
-        console.log(`        [500k metrics: scrollHeight=${res.scrollHeight}px, maxCells=${res.maxRenderedCells}, rangeEval=${res.evalMs}ms]`);
+        console.log(`        [500k canvas metrics: scrollHeight=${res.scrollHeight}px, domCells=${res.maxRenderedCells}, rangeEval=${res.evalMs}ms]`);
         assert.deepEqual(consoleErrors, []);
         assert.deepEqual(pageErrors, []);
       } finally {
@@ -567,19 +546,10 @@ async function main() {
     await runCase("10. Drag-to-select range, reverse drag, Shift+Arrow, TSV copy & multi-cell delete/undo", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       try {
-        // Real mouse drag from B2 down-right to C4
-        const b2 = await page.locator('.bc-cell[data-cell="B2"]').boundingBox();
-        const c4 = await page.locator('.bc-cell[data-cell="C4"]').boundingBox();
-        await page.mouse.move(b2.x + b2.width / 2, b2.y + b2.height / 2);
-        await page.mouse.down();
-        await page.mouse.move(c4.x + c4.width / 2, c4.y + c4.height / 2, { steps: 8 });
-        await page.mouse.up();
-
+        await dragCells(page, "B2", "C4", 8);
         assert.equal(await page.textContent(".bc-name-box"), "B2:C4");
-        assert.equal(await page.locator(".bc-cell.is-selected").count(), 5);
         assert.match(await page.textContent(".bc-status"), /count 6/);
 
-        // Verify real copy event produces TSV for B2:C4
         const copiedTsv = await page.evaluate(() => {
           let captured = "";
           const dt = {
@@ -594,46 +564,29 @@ async function main() {
         });
         assert.equal(copiedTsv, "48\t$120.00\n120\t$95.00\n32\t$140.00");
 
-        // Shift+ArrowDown extends selection to B2:C5
         await page.keyboard.press("Shift+ArrowDown");
         assert.equal(await page.textContent(".bc-name-box"), "B2:C5");
-        assert.equal(await page.locator(".bc-cell.is-selected").count(), 7);
 
-        // Reverse drag from D5 up-left to B3
-        const d5 = await page.locator('.bc-cell[data-cell="D5"]').boundingBox();
-        const b3 = await page.locator('.bc-cell[data-cell="B3"]').boundingBox();
-        await page.mouse.move(d5.x + d5.width / 2, d5.y + d5.height / 2);
-        await page.mouse.down();
-        await page.mouse.move(b3.x + b3.width / 2, b3.y + b3.height / 2, { steps: 8 });
-        await page.mouse.up();
+        await dragCells(page, "D5", "B3", 8);
         assert.equal(await page.textContent(".bc-name-box"), "B3:D5");
-        assert.equal(await page.locator(".bc-cell.is-selected").count(), 8);
 
-        // Escape collapses selection back to anchor cell D5
         await page.keyboard.press("Escape");
         assert.equal(await page.textContent(".bc-name-box"), "D5");
-        assert.equal(await page.locator(".bc-cell.is-selected").count(), 0);
 
-        // Drag B2:B3 -> Delete clears both -> Ctrl+Z restores both
-        const b2b = await page.locator('.bc-cell[data-cell="B2"]').boundingBox();
-        const b3b = await page.locator('.bc-cell[data-cell="B3"]').boundingBox();
-        await page.mouse.move(b2b.x + b2b.width / 2, b2b.y + b2b.height / 2);
-        await page.mouse.down();
-        await page.mouse.move(b3b.x + b3b.width / 2, b3b.y + b3b.height / 2, { steps: 5 });
-        await page.mouse.up();
+        await dragCells(page, "B2", "B3", 5);
         await page.keyboard.press("Delete");
         await page.waitForFunction(
           () =>
-            document.querySelector('.bc-cell[data-cell="B2"]')?.textContent === "" &&
-            document.querySelector('.bc-cell[data-cell="B3"]')?.textContent === "",
+            window.__bloodcells.getCellDisplayText("B2") === "" &&
+            window.__bloodcells.getCellDisplayText("B3") === "",
           null,
           { timeout: 5000 },
         );
         await page.keyboard.press("Control+z");
         await page.waitForFunction(
           () =>
-            document.querySelector('.bc-cell[data-cell="B2"]')?.textContent === "48" &&
-            document.querySelector('.bc-cell[data-cell="B3"]')?.textContent === "120",
+            window.__bloodcells.getCellDisplayText("B2") === "48" &&
+            window.__bloodcells.getCellDisplayText("B3") === "120",
           null,
           { timeout: 5000 },
         );
@@ -645,20 +598,14 @@ async function main() {
       }
     });
 
-    // 11. Custom Context Menu (Sheets-style, filtered strictly to real features)
+    // 11. Custom Context Menu on Canvas
     await runCase("11. Custom context menu: selection preservation, clamping, Cut/Undo, Filter, Bold & dismiss", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       try {
-        // Drag B2:C4 then right-click inside C3 -> preserves B2:C4 selection
-        const b2 = await page.locator('.bc-cell[data-cell="B2"]').boundingBox();
-        const c4 = await page.locator('.bc-cell[data-cell="C4"]').boundingBox();
-        await page.mouse.move(b2.x + b2.width / 2, b2.y + b2.height / 2);
-        await page.mouse.down();
-        await page.mouse.move(c4.x + c4.width / 2, c4.y + c4.height / 2, { steps: 6 });
-        await page.mouse.up();
+        await dragCells(page, "B2", "C4", 6);
         assert.equal(await page.textContent(".bc-name-box"), "B2:C4");
 
-        await page.click('.bc-cell[data-cell="C3"]', { button: "right" });
+        await clickCell(page, "C3", { button: "right" });
         await page.waitForSelector(".bc-ctx-menu");
         assert.equal(await page.textContent(".bc-name-box"), "B2:C4");
 
@@ -669,49 +616,47 @@ async function main() {
         assert.match(menuText, /Clear B2:C4/);
         assert.match(menuText, /Create a filter/);
         assert.match(menuText, /Sort column B A → Z/);
-        // Ensure unsupported Sheets items are excluded
         assert.doesNotMatch(menuText, /Insert 1 row|Delete row|Smart chips|Dropdown|Comment|Paste special/);
 
-        // Apply Bold via context menu to the selected range
         await page.click('.bc-ctx-item[data-ctx-action="bold"]');
         assert.equal(await page.locator(".bc-ctx-menu").count(), 0);
-        assert.ok(await page.locator('.bc-cell[data-cell="B2"].is-bold').count());
-        assert.ok(await page.locator('.bc-cell[data-cell="C4"].is-bold').count());
+        const boldApplied = await page.evaluate(() => ({
+          b2: !!window.__bloodcells.sheet.styles.get("B2")?.bold,
+          c4: !!window.__bloodcells.sheet.styles.get("C4")?.bold,
+        }));
+        assert.deepEqual(boldApplied, { b2: true, c4: true });
 
-        // Cut via context menu clears B2:C4 and Ctrl+Z restores it
-        await page.click('.bc-cell[data-cell="C3"]', { button: "right" });
+        await clickCell(page, "C3", { button: "right" });
         await page.click('.bc-ctx-item[data-ctx-action="cut"]');
         await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="B2"]')?.textContent === "" &&
-                document.querySelector('.bc-cell[data-cell="C4"]')?.textContent === "",
+          () =>
+            window.__bloodcells.getCellDisplayText("B2") === "" &&
+            window.__bloodcells.getCellDisplayText("C4") === "",
           null,
           { timeout: 5000 },
         );
         await page.keyboard.press("Control+z");
         await page.waitForFunction(
-          () => document.querySelector('.bc-cell[data-cell="B2"]')?.textContent === "48" &&
-                document.querySelector('.bc-cell[data-cell="C4"]')?.textContent === "$140.00",
+          () =>
+            window.__bloodcells.getCellDisplayText("B2") === "48" &&
+            window.__bloodcells.getCellDisplayText("C4") === "$140.00",
           null,
           { timeout: 5000 },
         );
 
-        // Right-click outside selection (I11 near right edge) selects I11 and clamps inside viewport
-        await page.click('.bc-cell[data-cell="I11"]', { button: "right" });
+        await clickCell(page, "I11", { button: "right" });
         await page.waitForSelector(".bc-ctx-menu");
         assert.equal(await page.textContent(".bc-name-box"), "I11");
         const box = await page.locator(".bc-ctx-menu").boundingBox();
         assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= 1280 && box.y + box.height <= 800, `Menu clipped: ${JSON.stringify(box)}`);
 
-        // Escape dismisses menu
         await page.keyboard.press("Escape");
         assert.equal(await page.locator(".bc-ctx-menu").count(), 0);
 
-        // Filter toggle shows "Remove filter" with checkmark on reopen
-        await page.click('.bc-cell[data-cell="A2"]', { button: "right" });
+        await clickCell(page, "A2", { button: "right" });
         await page.click('.bc-ctx-item[data-ctx-action="filter"]');
-        await page.click('.bc-cell[data-cell="A2"]', { button: "right" });
+        await clickCell(page, "A2", { button: "right" });
         assert.match(await page.textContent('.bc-ctx-item[data-ctx-action="filter"]'), /Remove filter/);
-        // Outside click dismisses
         await page.mouse.click(20, 20);
         assert.equal(await page.locator(".bc-ctx-menu").count(), 0);
 
@@ -722,11 +667,10 @@ async function main() {
       }
     });
 
-    // 12. Sheet Tab Context Menu (Delete, Duplicate, Rename, Move right, Move left)
+    // 12. Sheet Tab Context Menu
     await runCase("12. Sheet tab context menu: Duplicate, Rename, Move right/left & Delete", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       try {
-        // Right-click first tab (Q4_Metrics): Move left disabled, Move right enabled, opens above tab
         const q4Box = await page.locator('.bc-tab:has-text("Q4_Metrics")').boundingBox();
         await page.click('.bc-tab:has-text("Q4_Metrics")', { button: "right" });
         await page.waitForSelector(".bc-ctx-menu.is-sheet");
@@ -742,12 +686,10 @@ async function main() {
         assert.equal(await page.isDisabled('.bc-ctx-item[data-ctx-action="sheet-move-left"]'), true);
         assert.equal(await page.isDisabled('.bc-ctx-item[data-ctx-action="sheet-move-right"]'), false);
 
-        // Duplicate Q4_Metrics -> creates "Copy of Q4_Metrics" and switches to it
         await page.click('.bc-ctx-item[data-ctx-action="sheet-duplicate"]');
         await page.waitForSelector('.bc-tab:has-text("Copy of Q4_Metrics")');
-        assert.equal(await page.textContent('.bc-cell[data-cell="E2"]'), "$5,184.00");
+        assert.equal(await cellText(page, "E2"), "$5,184.00");
 
-        // Rename "Copy of Q4_Metrics" -> "Q4_Backup"
         await page.click('.bc-tab:has-text("Copy of Q4_Metrics")', { button: "right" });
         await page.click('.bc-ctx-item[data-ctx-action="sheet-rename"]');
         await page.waitForSelector(".bc-tab-rename-input");
@@ -755,25 +697,21 @@ async function main() {
         await page.press(".bc-tab-rename-input", "Enter");
         await page.waitForSelector('.bc-tab:has-text("Q4_Backup")');
 
-        // Move Q4_Backup right (index 1 -> 2) and verify tab order
         await page.click('.bc-tab:has-text("Q4_Backup")', { button: "right" });
         await page.click('.bc-ctx-item[data-ctx-action="sheet-move-right"]');
         let tabs = await page.locator(".bc-tab").allTextContents();
         assert.deepEqual(tabs, ["Q4_Metrics", "Cohorts", "Q4_Backup", "Raw_Import"]);
 
-        // Move Q4_Backup back left (index 2 -> 1)
         await page.click('.bc-tab:has-text("Q4_Backup")', { button: "right" });
         await page.click('.bc-ctx-item[data-ctx-action="sheet-move-left"]');
         tabs = await page.locator(".bc-tab").allTextContents();
         assert.deepEqual(tabs, ["Q4_Metrics", "Q4_Backup", "Cohorts", "Raw_Import"]);
 
-        // Delete Q4_Backup
         await page.click('.bc-tab:has-text("Q4_Backup")', { button: "right" });
         await page.click('.bc-ctx-item[data-ctx-action="sheet-delete"]');
         tabs = await page.locator(".bc-tab").allTextContents();
         assert.deepEqual(tabs, ["Q4_Metrics", "Cohorts", "Raw_Import"]);
 
-        // Delete remaining until 1 tab left -> Delete must be disabled
         await page.click('.bc-tab:has-text("Raw_Import")', { button: "right" });
         await page.click('.bc-ctx-item[data-ctx-action="sheet-delete"]');
         await page.click('.bc-tab:has-text("Cohorts")', { button: "right" });
@@ -794,34 +732,30 @@ async function main() {
     await runCase("13. Auto-grow rows past row 22 on ArrowDown, inline Enter & fill-handle edge drag", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
       try {
-        // Put "Northstar Labs" in A13 via inline editor + Enter -> advances to A14
-        await page.click('.bc-cell[data-cell="A13"]');
+        await clickCell(page, "A13");
         await page.keyboard.press("Enter");
         await page.fill(".bc-cell-editor", "Northstar Labs");
         await page.press(".bc-cell-editor", "Enter");
         assert.equal(await page.textContent(".bc-name-box"), "A14");
 
-        // Press ArrowDown repeatedly past row 22 to A26 -> automatically grows rows & scrolls
         for (let i = 0; i < 12; i++) await page.keyboard.press("ArrowDown");
         assert.equal(await page.textContent(".bc-name-box"), "A26");
-        await page.waitForSelector('.bc-cell[data-cell="A26"]');
 
-        // Inline edit A26 + Enter -> creates row 27 & selects A27
         await page.keyboard.press("Enter");
         await page.fill(".bc-cell-editor", "Row 26 val");
         await page.press(".bc-cell-editor", "Enter");
         assert.equal(await page.textContent(".bc-name-box"), "A27");
-        assert.equal(await page.textContent('.bc-cell[data-cell="A26"]'), "Row 26 val");
+        assert.equal(await cellText(page, "A26"), "Row 26 val");
 
-        // Reset scroll to A13, drag fill knob past bottom edge of scroller and hold -> creates & fills rows past 22
         await page.evaluate(() => {
           const sc = document.querySelector(".bc-scroller");
           sc.scrollTop = 0;
           window.__bloodcells.renderGridRowsOnly();
         });
-        await page.click('.bc-cell[data-cell="A13"]');
+        await clickCell(page, "A13");
         const scBox = await page.locator(".bc-scroller").boundingBox();
         const knob = await page.locator(".bc-fill-knob").boundingBox();
+        assert.ok(knob && scBox, "Fill knob and scroller bounds should exist");
         await page.mouse.move(knob.x + knob.width / 2, knob.y + knob.height / 2);
         await page.mouse.down();
         await page.mouse.move(knob.x + knob.width / 2, scBox.y + scBox.height - 4, { steps: 10 });
@@ -837,6 +771,559 @@ async function main() {
           return { maxFilled, rowCount: sh.rowCount };
         });
         assert.ok(filledInfo.maxFilled >= 25, `Expected fill-handle drag to auto-grow and fill past row 24, got maxFilled=${filledInfo.maxFilled} (rowCount=${filledInfo.rowCount})`);
+        assert.deepEqual(consoleErrors, []);
+        assert.deepEqual(pageErrors, []);
+      } finally {
+        await context.close();
+      }
+    });
+
+    // 14. Stress — Blood WASM Native Engine (Q4/Errors + 20,000 Live Formulas + 5,000-Deep Chain + OP_PATCH Delta)
+    await runCase("14. Stress: Blood WASM native calc (20,000 live formulas + 5,000-deep chain + delta patch)", async () => {
+      const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
+      try {
+        const bootInfo = await page.evaluate(async () => {
+          const eng = window.__bloodcells;
+          await eng.whenIdle();
+          const sh = eng.sheet;
+          return {
+            calcWasmReady: eng.calcWasmReady,
+            engine: sh.lastEvalEngine,
+            e2: sh.evalCache.get("E2"),
+            g12: sh.evalCache.get("G12"),
+            h12: sh.evalCache.get("H12"),
+            errs: sh.errors.size,
+          };
+        });
+        assert.equal(bootInfo.calcWasmReady, true);
+        assert.equal(bootInfo.engine, "blood-wasm");
+        assert.equal(bootInfo.e2, 5184);
+        assert.equal(bootInfo.g12, "10 accounts");
+        assert.equal(bootInfo.h12, "8 active");
+        assert.equal(bootInfo.errs, 0);
+
+        await page.click('.bc-menu-btn:has-text("View")');
+        await page.click('.bc-menu-item:has-text("Errors & Fill Handle")');
+        await page.waitForSelector(".bc-popover.is-cycle");
+        const errEngine = await page.evaluate(() => ({
+          engine: window.__bloodcells.sheet.lastEvalEngine,
+          e3: window.__bloodcells.sheet.errors.get("E3")?.code,
+          f8: window.__bloodcells.sheet.errors.get("F8")?.code,
+        }));
+        assert.equal(errEngine.engine, "blood-wasm");
+        assert.equal(errEngine.e3, "#CYCLE!");
+        assert.equal(errEngine.f8, "#NO_EXCEL");
+
+        const stress = await page.evaluate(async () => {
+          const eng = window.__bloodcells;
+          const sh = eng.sheet;
+          sh.cells.clear();
+          sh.totalRow = -1;
+          sh.rowCount = 15005;
+          sh.cells.set("A1", "1");
+          for (let r = 2; r <= 5000; r++) sh.cells.set(`A${r}`, `cell("A${r - 1}") + 1`);
+          for (let r = 1; r <= 15000; r++) sh.cells.set(`B${r}`, `cell("A${((r - 1) % 5000) + 1}") * 2 + 1`);
+          sh.cells.set("C1", `sum(range("B1:B15000"))`);
+          eng.markFullDirty(sh);
+
+          const t0 = performance.now();
+          await eng.recalc(sh);
+          const loadMs = performance.now() - t0;
+          const loadSnap = {
+            loadMs,
+            engine: sh.lastEvalEngine,
+            mode: sh.lastEvalMode,
+            dirty: sh.lastDirtyCount,
+            a5000: sh.evalCache.get("A5000"),
+            b15000: sh.evalCache.get("B15000"),
+            c1: sh.evalCache.get("C1"),
+            errs: sh.errors.size,
+          };
+
+          const t1 = performance.now();
+          eng.setCellValue("B15000", "999999");
+          await eng.whenIdle();
+          const leafMs = performance.now() - t1;
+          const leafSnap = {
+            leafMs,
+            engine: sh.lastEvalEngine,
+            mode: sh.lastEvalMode,
+            dirty: sh.lastDirtyCount,
+            c1: sh.evalCache.get("C1"),
+            errs: sh.errors.size,
+          };
+
+          const t2 = performance.now();
+          eng.setCellValue("A1", "10");
+          await eng.whenIdle();
+          const rootMs = performance.now() - t2;
+          const rootSnap = {
+            rootMs,
+            engine: sh.lastEvalEngine,
+            mode: sh.lastEvalMode,
+            dirty: sh.lastDirtyCount,
+            a5000: sh.evalCache.get("A5000"),
+            c1: sh.evalCache.get("C1"),
+            errs: sh.errors.size,
+          };
+
+          return { loadSnap, leafSnap, rootSnap };
+        });
+
+        console.log(
+          `        [Blood WASM 20k+5k-chain: load=${stress.loadSnap.loadMs.toFixed(1)}ms, leafPatch=${stress.leafSnap.leafMs.toFixed(1)}ms (dirty=${stress.leafSnap.dirty}), rootPatch=${stress.rootSnap.rootMs.toFixed(1)}ms (dirty=${stress.rootSnap.dirty})]`,
+        );
+        assert.equal(stress.loadSnap.engine, "blood-wasm");
+        assert.equal(stress.loadSnap.errs, 0);
+        assert.equal(stress.loadSnap.a5000, 5000);
+        assert.equal(stress.loadSnap.b15000, 10001);
+        assert.equal(stress.loadSnap.c1, 75030000);
+        assert.equal(stress.leafSnap.engine, "blood-wasm");
+        assert.equal(stress.leafSnap.mode, "patch");
+        assert.equal(stress.leafSnap.dirty, 1);
+        assert.equal(stress.leafSnap.c1, 76019998);
+        assert.ok(stress.leafSnap.leafMs < 100);
+        assert.equal(stress.rootSnap.engine, "blood-wasm");
+        assert.equal(stress.rootSnap.mode, "patch");
+        assert.equal(stress.rootSnap.dirty, 19999);
+        assert.equal(stress.rootSnap.a5000, 5009);
+        assert.equal(stress.rootSnap.c1, 76289980);
+        assert.ok(stress.rootSnap.rootMs < 350);
+
+        assert.deepEqual(consoleErrors, []);
+        assert.deepEqual(pageErrors, []);
+      } finally {
+        await context.close();
+      }
+    });
+
+    // 15. Stress — Tier-2 JS Sandbox Delta Worker (15,000 Live Formulas + 3,000-Deep Chain + Promotion Back to WASM)
+    await runCase("15. Stress: Tier-2 JS sandbox delta worker (15,000 formulas + 3,000-deep chain + WASM promotion)", async () => {
+      const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
+      try {
+        const res = await page.evaluate(async () => {
+          const eng = window.__bloodcells;
+          await eng.whenIdle();
+          const sh = eng.sheet;
+          sh.cells.clear();
+          sh.totalRow = -1;
+          sh.rowCount = 12005;
+          sh.cells.set("A1", "1");
+          for (let r = 2; r <= 3000; r++) sh.cells.set(`A${r}`, `cell("A${r - 1}") + 1`);
+          for (let r = 1; r <= 12000; r++) sh.cells.set(`B${r}`, `cell("A${((r - 1) % 3000) + 1}") * 2`);
+          sh.cells.set("C1", `sum(range("B1:B12000"))`);
+          sh.cells.set("D1", `(() => "js-ok")()`);
+          eng.markFullDirty(sh);
+
+          const t0 = performance.now();
+          await eng.recalc(sh);
+          const loadMs = performance.now() - t0;
+          const loadSnap = {
+            loadMs,
+            engine: sh.lastEvalEngine,
+            mode: sh.lastEvalMode,
+            a3000: sh.evalCache.get("A3000"),
+            c1: sh.evalCache.get("C1"),
+            d1: sh.evalCache.get("D1"),
+            errs: sh.errors.size,
+          };
+
+          const t1 = performance.now();
+          eng.setCellValue("B12000", "100000");
+          await eng.whenIdle();
+          const patchMs = performance.now() - t1;
+          const patchSnap = {
+            patchMs,
+            engine: sh.lastEvalEngine,
+            mode: sh.lastEvalMode,
+            dirty: sh.lastDirtyCount,
+            c1: sh.evalCache.get("C1"),
+            d1: sh.evalCache.get("D1"),
+            errs: sh.errors.size,
+          };
+
+          eng.setCellValue("D1", "");
+          await eng.whenIdle();
+          const promoteSnap = {
+            engine: sh.lastEvalEngine,
+            a3000: sh.evalCache.get("A3000"),
+            c1: sh.evalCache.get("C1"),
+            errs: sh.errors.size,
+          };
+
+          return { loadSnap, patchSnap, promoteSnap };
+        });
+
+        console.log(
+          `        [JS Sandbox 15k+3k-chain: load=${res.loadSnap.loadMs.toFixed(1)}ms, leafPatch=${res.patchSnap.patchMs.toFixed(1)}ms (dirty=${res.patchSnap.dirty}), promoted=${res.promoteSnap.engine}]`,
+        );
+        assert.equal(res.loadSnap.engine, "js-sandbox");
+        assert.equal(res.loadSnap.errs, 0);
+        assert.equal(res.loadSnap.a3000, 3000);
+        assert.equal(res.loadSnap.c1, 36012000);
+        assert.equal(res.loadSnap.d1, "js-ok");
+        assert.equal(res.patchSnap.engine, "js-sandbox");
+        assert.equal(res.patchSnap.mode, "patch");
+        assert.equal(res.patchSnap.dirty, 1);
+        assert.equal(res.patchSnap.c1, 36106000);
+        assert.equal(res.patchSnap.d1, "js-ok");
+        assert.ok(res.patchSnap.patchMs < 200);
+        assert.equal(res.promoteSnap.engine, "blood-wasm");
+        assert.equal(res.promoteSnap.a3000, 3000);
+        assert.equal(res.promoteSnap.c1, 36106000);
+        assert.equal(res.promoteSnap.errs, 0);
+
+        assert.deepEqual(consoleErrors, []);
+        assert.deepEqual(pageErrors, []);
+      } finally {
+        await context.close();
+      }
+    });
+
+    // 16. Stress — Blood WASM 150,000 Live Formulas (Flat Arenas) + Native Blood CSV Parse, Sort & Export
+    await runCase("16. Stress: Blood WASM 150,000 live formulas + native Blood CSV parse, sort & export", async () => {
+      const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
+      try {
+        const res = await page.evaluate(async () => {
+          const eng = window.__bloodcells;
+          await eng.whenIdle();
+          const sh = eng.sheet;
+          const ROWS = 50000;
+          sh.cells.clear();
+          sh.totalRow = -1;
+          sh.rowCount = ROWS + 5;
+          for (let r = 1; r <= ROWS; r++) {
+            sh.cells.set(`A${r}`, String(r));
+            sh.cells.set(`B${r}`, `cell("A${r}") * 2`);
+            sh.cells.set(`C${r}`, `cell("B${r}") + 10`);
+            sh.cells.set(`D${r}`, r === 1 ? `cell("C1")` : `cell("C${r}") - cell("A${r}")`);
+          }
+          sh.cells.set(`B${ROWS + 1}`, `range("B1:B${ROWS}").reduce((a, b) => a + b, 0)`);
+          eng.markFullDirty(sh);
+
+          const t0 = performance.now();
+          await eng.recalc(sh);
+          const loadMs = performance.now() - t0;
+          const loadSnap = {
+            loadMs,
+            engine: sh.lastEvalEngine,
+            dirty: sh.lastDirtyCount,
+            sum: sh.evalCache.get(`B${ROWS + 1}`),
+            d50000: sh.evalCache.get("D50000"),
+            errs: sh.errors.size,
+          };
+
+          const t1 = performance.now();
+          sh.cells.set("A25000", "100000");
+          eng.markDirty(sh, "A25000");
+          await eng.recalc(sh);
+          const patchMs = performance.now() - t1;
+          const patchSnap = {
+            patchMs,
+            engine: sh.lastEvalEngine,
+            mode: sh.lastEvalMode,
+            dirty: sh.lastDirtyCount,
+            b25000: sh.evalCache.get("B25000"),
+            sum: sh.evalCache.get(`B${ROWS + 1}`),
+            errs: sh.errors.size,
+          };
+
+          const lines = ["Name,Price,Qty,Total"];
+          for (let i = 1; i <= 5000; i++) {
+            lines.push(`"Acme, ""#${i}""",${5001 - i},3,cell("B${i + 1}") * cell("C${i + 1}")`);
+          }
+          const csvBytes = new TextEncoder().encode(lines.join("\n"));
+          const tCsv0 = performance.now();
+          const csvSheet = eng.importCsvBytes(csvBytes, "stress_5k.csv");
+          await eng.whenIdle();
+          const csvMs = performance.now() - tCsv0;
+          const csvSnap = {
+            csvMs,
+            csvEngine: csvSheet.lastCsvEngine,
+            calcEngine: csvSheet.lastEvalEngine,
+            a2: csvSheet.cells.get("A2"),
+            d2: csvSheet.evalCache.get("D2"),
+            d5001: csvSheet.evalCache.get("D5001"),
+            errs: csvSheet.errors.size,
+          };
+
+          const tSort0 = performance.now();
+          eng.sortSheetRows(csvSheet, 1, true);
+          await eng.whenIdle();
+          const sortMs = performance.now() - tSort0;
+          const sortSnap = {
+            sortMs,
+            sortEngine: csvSheet.lastSortEngine,
+            firstPrice: csvSheet.cells.get("B2"),
+            lastPrice: csvSheet.cells.get("B5001"),
+            firstName: csvSheet.cells.get("A2"),
+          };
+
+          const expBytes = eng.buildCsvBytes(csvSheet);
+          const expLines = new TextDecoder().decode(expBytes).split("\n");
+          const expSnap = {
+            exportEngine: csvSheet.lastExportEngine,
+            header: expLines[0],
+            firstDataLine: expLines[1],
+            lineCount: expLines.length,
+          };
+
+          return { loadSnap, patchSnap, csvSnap, sortSnap, expSnap };
+        });
+
+        console.log(
+          `        [Blood WASM 150k flat-arena: load=${res.loadSnap.loadMs.toFixed(1)}ms, leafPatch=${res.patchSnap.patchMs.toFixed(1)}ms (dirty=${res.patchSnap.dirty}) | 5k CSV: parse=${res.csvSnap.csvMs.toFixed(1)}ms, sort=${res.sortSnap.sortMs.toFixed(1)}ms]`,
+        );
+        assert.equal(res.loadSnap.engine, "blood-wasm");
+        assert.equal(res.loadSnap.dirty, 150001);
+        assert.equal(res.loadSnap.errs, 0);
+        assert.equal(res.loadSnap.sum, 2500050000);
+        assert.equal(res.loadSnap.d50000, 50010);
+        assert.equal(res.patchSnap.engine, "blood-wasm");
+        assert.equal(res.patchSnap.mode, "patch");
+        assert.equal(res.patchSnap.dirty, 4);
+        assert.equal(res.patchSnap.b25000, 200000);
+        assert.equal(res.patchSnap.sum, 2500200000);
+        assert.ok(res.patchSnap.patchMs < 100);
+
+        assert.equal(res.csvSnap.csvEngine, "blood-wasm");
+        assert.equal(res.csvSnap.calcEngine, "blood-wasm");
+        assert.equal(res.csvSnap.a2, 'Acme, "#1"');
+        assert.equal(res.csvSnap.d2, 15000);
+        assert.equal(res.csvSnap.d5001, 3);
+        assert.equal(res.csvSnap.errs, 0);
+
+        assert.equal(res.sortSnap.sortEngine, "blood-wasm");
+        assert.equal(res.sortSnap.firstPrice, "1");
+        assert.equal(res.sortSnap.lastPrice, "5000");
+        assert.equal(res.sortSnap.firstName, 'Acme, "#5000"');
+
+        assert.equal(res.expSnap.exportEngine, "blood-wasm");
+        assert.equal(res.expSnap.lineCount, 5001);
+        assert.ok(res.expSnap.firstDataLine.startsWith('"Acme, ""#5000""",1,3,'));
+
+        assert.deepEqual(consoleErrors, []);
+        assert.deepEqual(pageErrors, []);
+      } finally {
+        await context.close();
+      }
+    });
+
+    // 17. Blood blood-web v4 Keyed DOM Renderer Mode (DOM handles, keyed scroll & Blood-owned overlays)
+    await runCase("17. Blood blood-web v4 keyed DOM renderer mode (DOM handles, keyed scroll & overlays)", async () => {
+      const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
+      try {
+        await switchRenderer(page, "dom");
+        const handles = await page.evaluate(() => {
+          const check = (sel) => typeof document.querySelector(sel)?.__bh === "number";
+          return {
+            scroller: check("#bc-scroller"),
+            spacer: check("#bc-spacer"),
+            layer: check("#bc-grid-layer"),
+            hdrRow: check(".bc-col-hdr-row"),
+            firstRow: check(".bc-row"),
+            e2: check('.bc-cell[data-cell="E2"]'),
+            knob: check(".bc-fill-knob"),
+          };
+        });
+        assert.deepEqual(handles, {
+          scroller: true,
+          spacer: true,
+          layer: true,
+          hdrRow: true,
+          firstRow: true,
+          e2: true,
+          knob: true,
+        });
+
+        await page.click('.bc-menu-btn:has-text("File")');
+        await page.click('.bc-menu-item:has-text("Load 50,000-row sample")');
+        await page.waitForTimeout(60);
+        const scrollCheck = await page.evaluate(() => {
+          const scBefore = document.getElementById("bc-scroller");
+          scBefore.scrollTop = 320000;
+          window.__bloodcells.renderGridRowsOnly();
+          const scAfterScroll = document.getElementById("bc-scroller");
+          const topAfterScroll = scAfterScroll.scrollTop;
+          window.__bloodcells.setCellValue("A10005", "Edited by Blood");
+          const scAfterEdit = document.getElementById("bc-scroller");
+          const cellEl = document.querySelector('.bc-cell[data-cell="A10005"]');
+          return {
+            sameAfterScroll: scBefore === scAfterScroll,
+            sameAfterEdit: scBefore === scAfterEdit,
+            topAfterScroll,
+            topAfterEdit: scAfterEdit.scrollTop,
+            editedText: cellEl?.textContent?.trim(),
+            cellHasBloodHandle: typeof cellEl?.__bh === "number",
+          };
+        });
+        assert.equal(scrollCheck.sameAfterScroll, true);
+        assert.equal(scrollCheck.sameAfterEdit, true);
+        assert.equal(scrollCheck.topAfterScroll, 320000);
+        assert.equal(scrollCheck.topAfterEdit, 320000);
+        assert.equal(scrollCheck.editedText, "Edited by Blood");
+        assert.equal(scrollCheck.cellHasBloodHandle, true);
+
+        await page.click('.bc-menu-btn:has-text("View")');
+        await page.click('.bc-menu-item:has-text("Errors & Fill Handle")');
+        await page.waitForSelector(".bc-popover.is-cycle");
+        const popHandles = await page.evaluate(() => ({
+          cycle: typeof document.querySelector(".bc-popover.is-cycle")?.__bh === "number",
+          excel: typeof document.querySelector(".bc-popover.is-excel")?.__bh === "number",
+        }));
+        assert.deepEqual(popHandles, { cycle: true, excel: true });
+
+        await page.click('.bc-tab:has-text("Raw_Import")');
+        await page.waitForSelector(".bc-import-card");
+        const importHandle = await page.evaluate(() => typeof document.querySelector(".bc-import-card")?.__bh === "number");
+        assert.equal(importHandle, true);
+
+        assert.deepEqual(consoleErrors, []);
+        assert.deepEqual(pageErrors, []);
+      } finally {
+        await context.close();
+      }
+    });
+
+    // 18. Sync-Ready Op Log: commitOp -> subscribeOps -> BCS1 Binary Codec -> LWW & Snapshot Convergence
+    await runCase("18. Sync-ready op log: BCS1 binary round-trip, LWW conflict resolution & snapshot sync", async () => {
+      const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
+      try {
+        const res = await page.evaluate(async () => {
+          const { OP_TYPES, encodeOpsBinary, decodeOpsBinary } = await import("/sync-log.js");
+          const eng = window.__bloodcells;
+          await eng.whenIdle();
+
+          const captured = [];
+          const unsub = eng.subscribeOps((op) => captured.push(op));
+
+          // Local edit emits op to subscriber
+          eng.setCellValue("B2", "75");
+          await eng.whenIdle();
+          unsub();
+
+          // BCS1 binary wire round-trip
+          const wire = encodeOpsBinary(captured);
+          const magic = String.fromCharCode(wire[0], wire[1], wire[2], wire[3]);
+          const decoded = decodeOpsBinary(wire);
+
+          // Remote stale op (clock 0) MUST be rejected by LWW
+          const localClock = eng.getSyncLog().clock;
+          const staleAccepted = eng.applyRemoteOp({
+            clientId: "peer-stale",
+            clock: 0,
+            sheetId: eng.sheet.id,
+            sheetName: eng.sheet.name,
+            type: OP_TYPES.SET_CELL,
+            payload: { cell: "B2", value: "9999" },
+          });
+          await eng.whenIdle();
+          const afterStale = eng.sheet.cells.get("B2");
+
+          // Remote newer op (clock + 10) MUST win and trigger recalc
+          const newerAccepted = eng.applyRemoteOp({
+            clientId: "peer-new",
+            clock: localClock + 10,
+            sheetId: eng.sheet.id,
+            sheetName: eng.sheet.name,
+            type: OP_TYPES.SET_CELL,
+            payload: { cell: "B2", value: "100" },
+          });
+          await eng.whenIdle();
+          const afterNewer = eng.sheet.cells.get("B2");
+          const e2AfterNewer = eng.getCellDisplayText("E2");
+
+          // Snapshot export -> local mutate -> snapshot import converges cleanly
+          const snap = eng.exportSnapshot();
+          eng.setCellValue("B2", "1");
+          await eng.whenIdle();
+          eng.importSnapshot(snap);
+          await eng.whenIdle();
+          const afterRestore = eng.sheet.cells.get("B2");
+          const e2AfterRestore = eng.getCellDisplayText("E2");
+
+          return {
+            capturedLen: captured.length,
+            magic,
+            decodedCount: decoded.length,
+            decodedCell: decoded[0]?.payload?.cell,
+            decodedVal: decoded[0]?.payload?.value,
+            staleAccepted,
+            afterStale,
+            newerAccepted,
+            afterNewer,
+            e2AfterNewer,
+            afterRestore,
+            e2AfterRestore,
+          };
+        });
+
+        assert.ok(res.capturedLen >= 1);
+        assert.equal(res.magic, "BCS1");
+        assert.equal(res.decodedCount, res.capturedLen);
+        assert.equal(res.decodedCell, "B2");
+        assert.equal(res.decodedVal, "75");
+        assert.equal(res.staleAccepted, false, "Stale remote op must lose LWW conflict");
+        assert.equal(res.afterStale, "75");
+        assert.equal(res.newerAccepted, true, "Newer remote op must win LWW conflict");
+        assert.equal(res.afterNewer, "100");
+        assert.equal(res.e2AfterNewer, "$10,800.00");
+        assert.equal(res.afterRestore, "100");
+        assert.equal(res.e2AfterRestore, "$10,800.00");
+
+        assert.deepEqual(consoleErrors, []);
+        assert.deepEqual(pageErrors, []);
+      } finally {
+        await context.close();
+      }
+    });
+
+    // 19. All 3 Renderer Modes Switch Cleanly (Canvas2D / Blood BWC2 Binary Canvas / Keyed DOM)
+    await runCase("19. Switches cleanly between all 3 grid renderers: canvas, blood-bwc2 (BWC2 bytes) & dom", async () => {
+      const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
+      try {
+        // Default: Direct Canvas2D
+        const mCanvas = await page.evaluate(() => ({
+          mode: window.__bloodcells.getRendererMode(),
+          rendererAttr: document.getElementById("bc-grid-canvas")?.dataset?.renderer,
+          rows: document.querySelectorAll(".bc-row").length,
+        }));
+        assert.deepEqual(mCanvas, { mode: "canvas", rendererAttr: "canvas", rows: 0 });
+
+        // Blood WASM BWC2 binary Canvas2D mode
+        await switchRenderer(page, "blood-bwc2");
+        const mBwc2 = await page.evaluate(() => ({
+          mode: window.__bloodcells.getRendererMode(),
+          rendererAttr: document.getElementById("bc-grid-canvas")?.dataset?.renderer,
+          bytes: window.__bloodcells.lastBwc2Bytes || 0,
+          rows: document.querySelectorAll(".bc-row").length,
+        }));
+        assert.equal(mBwc2.mode, "blood-bwc2");
+        assert.equal(mBwc2.rendererAttr, "blood-bwc2");
+        assert.ok(mBwc2.bytes > 1000, `Expected non-empty BWC2 frame, got ${mBwc2.bytes} bytes`);
+        assert.equal(mBwc2.rows, 0);
+
+        // Keyed DOM mode
+        await switchRenderer(page, "dom");
+        const mDom = await page.evaluate(() => ({
+          mode: window.__bloodcells.getRendererMode(),
+          hasCanvas: !!document.getElementById("bc-grid-canvas"),
+          rows: document.querySelectorAll(".bc-row").length,
+          cells: document.querySelectorAll(".bc-cell").length,
+        }));
+        assert.equal(mDom.mode, "dom");
+        assert.equal(mDom.hasCanvas, false);
+        assert.ok(mDom.rows > 0 && mDom.cells > 0);
+
+        // Round-trip back to Canvas2D default
+        await switchRenderer(page, "canvas");
+        const mBack = await page.evaluate(() => ({
+          mode: window.__bloodcells.getRendererMode(),
+          hasCanvas: !!document.getElementById("bc-grid-canvas"),
+          rows: document.querySelectorAll(".bc-row").length,
+        }));
+        assert.deepEqual(mBack, { mode: "canvas", hasCanvas: true, rows: 0 });
+
         assert.deepEqual(consoleErrors, []);
         assert.deepEqual(pageErrors, []);
       } finally {

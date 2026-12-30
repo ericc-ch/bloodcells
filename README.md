@@ -1,49 +1,112 @@
 # Bloodcells
 
-A strictly client-side sparse spreadsheet with JavaScript formulas, built with **zero React** using **Blood (`v0.0.26`)** + **`blood-web` v4** compiled to WebAssembly (`public/bloodcells.wasm`), paired with an ES-module virtualized grid engine and a sandboxed formula evaluator.
+A strictly client-side sparse spreadsheet with JavaScript formulas, built with **zero React** using **Blood (`v0.0.26`)** + **`blood-web` v4** compiled to a single zero-import WebAssembly module (`public/bloodcells.wasm`, `359 KB`), paired with a Google Sheets-style HTML5 `<canvas>` grid (plus Blood `BWC2` Canvas2D and keyed DOM modes), a sync-ready `BCS1` operation log, and an opaque-origin sandboxed JS formula worker.
 
 No backend server, database, auth, or API keys are used — all data and computation stay in the browser.
 
 ## Architecture
 
-- **UI shell (`bloodcells/bloodcells.blood` -> `public/bloodcells.wasm`):**
-  - Compiled with Blood `0.0.26` + `wasi-sdk` (`clang` / `wasm-ld`) to a zero-import `wasm32-unknown-unknown` module (`~208 KB` uncompressed) using `web.abi.serve`.
-  - Runs the top menu bar, toolbar, formula bar, sheet tabs, conditional overlays, and status bar.
-  - Because `blood-web` v4 lacks inline SVG constructors, icons use CSS `mask-image` data-URI SVGs that inherit `currentColor`.
-  - Imperative host container `#bc-grid-host` is keyed at a fixed sibling index, with conditional overlays placed in a trailing keyed wrapper (`key: "bc-overlays"`), so menu toggles do not remount the grid.
-- **WASM ↔ JS bridge:**
-  - WASM → JS: `Cmds.canvas2d("#bc-grid-host", bytes)` (`OP_CMD_CAP` → `window.__bw_caps.canvas2d`).
-  - JS → WASM: hidden `<input id="bc-sync-input">` firing synthetic `input` events with `\x1f`-delimited payloads.
-- **Grid & DAG engine (`public/bloodcells-engine.js`):**
-  - Sparse cell store, dependency extraction & cycle/error detection (`#CYCLE!`, `#NO_EXCEL`, `#TIMEOUT!`), fill-handle row shifting, undo/redo history, sort/filter, CSV import/export, and a virtualized DOM scroller keeping rendered cell count bounded even at 50,000 rows.
-- **Sandboxed formula evaluator (`#bc-formula-sandbox` + `public/formula-worker.js`):**
-  - User formulas run in the browser's native JS engine (Blood has no built-in JS interpreter).
-  - Execution is isolated inside a browser-enforced opaque-origin iframe (`sandbox="allow-scripts"`, no `allow-same-origin`, `location.origin === "null"`).
-  - Strict CSP on the iframe: `default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:; connect-src 'none'; img-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';`.
-  - Inside the iframe runs a dedicated `blob:` Web Worker that strips and freezes ambient APIs (`fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `importScripts`, `Worker`, `BroadcastChannel`, `indexedDB`, `caches`, `postMessage`, `navigator.sendBeacon`, etc.) as defense-in-depth.
-  - Both sides validate `ev.source` on `postMessage`.
-  - A **350 ms watchdog** destroys and respawns the entire sandboxed iframe + worker on infinite loops (`#TIMEOUT!`) without freezing the UI.
-  - Caveat: a formula can still consume CPU/RAM inside the isolated iframe/worker until terminated at 350 ms.
+- **Unified Blood `0.0.26` WASM module (`bloodcells/bloodcells.blood` + `bloodcells/calc.blood` → `public/bloodcells.wasm`):**
+  - Single zero-import `wasm32-unknown-unknown` binary (`359 KB` uncompressed, `--opt z --lto full`) exporting both `bw_call` (UI, menus, overlays, and `BWC2` binary canvas renderer) and `bc_calc` (native calculation, CSV, and sort engine).
+  - **Three selectable grid renderers** (switchable live under **View → Grid**):
+    1. **Canvas 2D (`"canvas"`, default):** Google Sheets-style DPR-scaled `<canvas>` grid (`#bc-grid-canvas`) with sticky row/column headers, zero DOM row/cell nodes (`111` total DOM nodes even at 500,000 rows), binary-truncated text using `Plus Jakarta Sans` + `JetBrains Mono`, and positioned DOM overlays for `.bc-cell-editor`, `.bc-fill-knob`, `.bc-popover`, and `.bc-import-card`.
+    2. **Blood `BWC2` Canvas (`"blood-bwc2"`):** `blood-web` v4 `web.Canvas2d` emits a real `BWC2` v1 binary command stream (~`24.1 KB` per viewport frame at 50k rows) directly from Blood WASM, replayed onto `#bc-grid-canvas` with zero DOM row/cell nodes (`110` total DOM nodes).
+    3. **Keyed DOM (`"dom"`):** Blood WASM renders and diffs keyed `.bc-row` / `.bc-cell` elements inside `#bc-scroller` / `#bc-spacer` / `#bc-grid-layer` while preserving scroll identity and `scrollTop`.
+  - **Flat-Arena Native Blood WASM Calc, CSV & Sort Engine (`bc_calc`, Tier 1):**
+    - Resident sparse cell store backed by `web.U64Map` (packed `(row << 16) | col` keys) with flat contiguous arenas (`arena_ops`/`arena_nums`/`arena_a`/`arena_b`, `dep_pool`, `dep_slot_pool`, `range_pool`, shared `str_pool`), intrusive linked-list reverse adjacency (`rev_head`/`rev_child`/`rev_next`), generation-stamped `OP_PATCH`, `err_slots`, and **exact O(1) incremental `SUM` range caching** (`sum_cache_val`/`sum_cache_valid`) — zero hash lookups inside the dirty-evaluation DFS, scaling cleanly to **500,000 rows (1.5M live formulas)**.
+    - Opcodes: `OP_INIT`, `OP_LOAD`, `OP_PATCH`, `OP_READ`, `OP_CLOSE`, `OP_PARSE_CSV`, `OP_EXPORT_CSV`, `OP_SORT_ROWS`, `OP_GET_RANGE (9)`, `OP_LOAD_STRUCT (10)`, and `OP_BENCH_INFO (11)`.
+    - Flat RPN bytecode compiler & stack-machine VM (`+ - * / ()`, unary `-`, `cell()`, `sum(range())`, `avg(range())`, `range().reduce((a, b) => a + b, 0)`, `range().length`, `range().filter(x => x === "...").length`, trailing `+ " suffix"`, `Math.{abs,round,floor,ceil,min,max}`, `#CYCLE!`, `#NO_EXCEL`, `#REF!`, `#ERR!`), iterative BFS dirty-subgraph discovery, and **zero-recursion iterative 3-color topological sort**.
+    - **Native Blood WASM CSV/TSV & Sort:** RFC-4180 CSV/TSV parser (UTF-8 BOM handling, quoted commas, `""` escaping, direct DAG evaluation), RFC-4180 CSV serializer, and zero-recursion bottom-up iterative merge sort.
+- **Sync-Ready Operation Log (`public/sync-log.js`):**
+  - Pure ES module with **zero React and zero network dependencies** ready for drop-in future `blood-web` `pkg/sync` transport wiring:
+    - All workbook edits (`set_cell`, `set_cells_batch`, `set_style`, `add_sheet`, `rename_sheet`, `delete_sheet`) flow through `engine.commitOp()`.
+    - Compact little-endian **`BCS1`** binary wire codec (`encodeOpsBinary` / `decodeOpsBinary`), Lamport logical clock, and per-key Last-Write-Wins (`LWW`) conflict resolution (`compareVersions` tie-broken by `clientId`).
+    - Public hooks on `BloodcellsEngine`: `commitOp`, `subscribeOps`, `applyRemoteOp`, `applyRemoteOps`, `exportSnapshot`, `importSnapshot`, and `getSyncLog`.
+    - Dropping in a live transport later takes ~3 lines:
+      ```js
+      const unsub = engine.subscribeOps((op) => transport.send(encodeOpsBinary([op])));
+      transport.onMessage((bytes) => engine.applyRemoteOps(decodeOpsBinary(bytes)));
+      transport.onJoin(() => transport.sendSnapshot(engine.exportSnapshot()));
+      ```
+- **Tier-2 Sandboxed JS Formula Evaluator (`#bc-formula-sandbox` + `public/formula-worker.js`):**
+  - Arbitrary JavaScript outside Blood WASM's bytecode subset routes automatically to an opaque-origin iframe (`sandbox="allow-scripts"`, `location.origin === "null"`, strict CSP `default-src 'none'; ...`) running a dedicated `blob:` Web Worker with frozen ambient globals, `ev.source` validation, and a kill/respawn watchdog (`350 ms` for interactive edits/patches, `1200 ms` for bulk loads > 2,000 cells → `#TIMEOUT!`). Promotes seamlessly back to Blood WASM once arbitrary JS cells are cleared.
+- **Thin Browser-API Adapter (`public/bloodcells-engine.js`):**
+  - Bridges browser APIs `blood-web` v4 lacks (`canvas` pointer hit-testing, `scroll`, `contextmenu`, `copy`/`cut`/`paste`, `dragover`/`drop`, `resize`, global drag selection & auto-scroll, `FileReader`/`Blob`), and routes `BWC2` magic-byte frames in `window.__bw_caps.canvas2d`.
+
+## Benchmarks
+
+Run the reproducible harnesses yourself:
+
+```bash
+npm run bench:calc    # Isolated 20s-timeout calc benchmarks vs Typed-Array JS, HyperFormula 4.0.0 & IronCalc 0.10.0
+npm run bench:render  # Real headless Chromium renderer benchmark (50,000 rows) across all 3 grid modes
+```
+
+### Calc Engine Benchmark (Canonical `3N + 1` Formula Workload)
+
+Every row computes `E(r) = B(r)*C(r)*(1-D(r))`, running-total dependency chain `F(r) = E(r) + F(r-1)` across all `N` rows, `G(r) = F(r)/r`, and `SUM(E1:E{N})`. Measured via `benchmarks/calc-bench.mjs` (`benchmarks/calc-results.json`):
+
+| Engine | Rows | Formulas | Build (ms) | Root Edit B1 (ms) | Leaf Edit (ms) | Mem (MB) | Exact |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| Blood WASM (`OP_LOAD_STRUCT`) | 50,000 | 150,001 | 577.45 | 56.10 | **0.027** | 90.3 | yes |
+| Blood WASM (text `OP_LOAD`) | 50,000 | 150,001 | 1,092.70 | 23.31 | **0.029** | 98.6 | yes |
+| Typed-Array JS (baseline) | 50,000 | 150,001 | 10.69 | 3.37 | 0.031 | 2.3 | yes |
+| HyperFormula 4.0.0 (JS, `maxRows: 50010`) | 50,000 | 150,001 | 4,616.04 | 1,019.52 | 60.429 | 149.6 | yes |
+| HyperFormula 4.0.0 (JS, default config) | 50,000 | 150,001 | `SheetSizeLimitExceededError` (40k cap) | — | — | — | — |
+| IronCalc 0.10.0 (Rust/WASM) | 50,000 | 150,001 | timeout (>20s) | — | — | — | — |
+| Blood WASM (`OP_LOAD_STRUCT`) | 150,000 | 450,001 | 1,301.65 | 117.79 | **0.039** | 197.8 | yes |
+| Blood WASM (text `OP_LOAD`) | 150,000 | 450,001 | 4,179.05 | 116.81 | 0.177 | 221.9 | yes |
+| Typed-Array JS (baseline) | 150,000 | 450,001 | 24.99 | 44.31 | 0.027 | 6.9 | yes |
+| HyperFormula 4.0.0 (JS) | 10,000 | 30,001 | 1,430.92 | 417.08 | 3.062 | 53.7 | yes |
+| IronCalc 0.10.0 (Rust/WASM) | 10,000 | 30,001 | timeout (>20s) | — | — | — | — |
+| Blood WASM (`OP_LOAD_STRUCT`) | 500,000 | 1,500,001 | 4,754.35 | 365.28 | **0.031** | 795.8 | yes |
+| Typed-Array JS (baseline) | 500,000 | 1,500,001 | 67.04 | 24.45 | 0.028 | 22.9 | yes |
+
+*Honest note:* A hardcoded typed-array JS baseline has zero formula parser, DAG, bytecode VM, or WASM copy overhead, so it builds and propagates full-column roots faster than any general spreadsheet engine. Among real formula-parsing DAG engines, **Blood WASM beats HyperFormula 4.0.0 at 50k rows by ~8× on build, ~18–44× on 100k-cell root edit, ~2,238× on leaf edit (`0.027 ms` vs `60.429 ms`), and uses ~1.7× less memory**, and scales to 500k rows (1.5M formulas) where both HyperFormula (default cap 40k) and IronCalc (timed out >20s at 10k; ~63.9s build at 2,000 rows in a separate check) fall behind.
+
+### Real-Chromium Renderer Benchmark (50,000 Rows)
+
+Measured via `benchmarks/render-bench.mjs` (`benchmarks/render-results.json`, software SwiftShader Canvas2D in headless Chromium):
+
+| Renderer | DOM Nodes | Grid Row/Cell Nodes | Scroll Sync avg / p95 (ms) | Scroll rAF avg / p95 (ms) | Update Sync avg / p95 (ms) | BWC2 Frame |
+|---|---:|---:|---:|---:|---:|---:|
+| **`canvas` (default)** | **111** | **0 / 0** | **24.56 / 35** | **23.31 / 37** | **20.77 / 30.6** | — |
+| `blood-bwc2` (Blood WASM `web.Canvas2d`) | **110** | **0 / 0** | 39.64 / 56.9 | 70.81 / 97.7 | 31.16 / 56.4 | 24.1 KB |
+| `dom` (Blood keyed DOM) | 582 | 23 / 207 | 52.36 / 108.5 | 72.76 / 128.3 | 32.73 / 57.4 | — |
+
+On real GPU-accelerated displays Canvas2D paints significantly faster than software SwiftShader; even in headless Chromium, `canvas` cuts scroll p95 tail latency by **3.1×** (`35 ms` vs `108.5 ms`) and shrinks DOM count by **5.2×** (`111` vs `582`).
 
 ## Scripts
 
 - `npm run dev` — start Vite dev server (port 3000)
 - `npm run build` — production build
-- `npm run build:blood` — recompile `bloodcells/bloodcells.blood` to `public/bloodcells.wasm` (only needed when editing `.blood` sources; requires `blood` + `clang`/`wasm-ld`)
+- `npm run build:blood` — recompile `bloodcells/` (`bw_call` + `bc_calc`) to `public/bloodcells.wasm` (requires `blood` + `clang`/`wasm-ld`)
 - `npm run test:e2e` — run real headless Chromium E2E & stress test suite (`e2e/bloodcells.e2e.mjs`) against `http://127.0.0.1:3000/`
+- `npm run bench:calc` — run isolated calc engine benchmarks vs Typed-Array JS, HyperFormula 4.0.0, and IronCalc 0.10.0
+- `npm run bench:render` — run real-Chromium 50k-row renderer benchmark across `canvas`, `blood-bwc2`, and `dom`
 
 ## E2E & Stress Tests
 
-All tests in `e2e/bloodcells.e2e.mjs` drive the live app in headless Chromium (`playwright-core`) — no unit tests. Current coverage includes:
+All **19/19 tests** in `e2e/bloodcells.e2e.mjs` drive the live app in headless Chromium (`playwright-core`) — zero unit tests:
 
-1. Zero-React WASM boot, Q4_Metrics DAG, and dependency highlighting
-2. Formula bar commit, inline edit, keyboard navigation, and undo/redo
-3. Error modes (`#CYCLE!`, `#NO_EXCEL`), revert/replace actions, and fill-handle drag
-4. Sandbox security: `sandbox="allow-scripts"` opaque origin (`"null"`), blocked `document`/`window`/`fetch`/`XHR`/`WebSocket`/`importScripts` (including constructor escape), `#TIMEOUT!` termination under 2s (350 ms watchdog), and clean respawn recovery
+1. Zero-React WASM boot on default `<canvas>` grid (0 DOM row/cell nodes), Q4_Metrics DAG (`blood-wasm`), and live dependency highlighting
+2. Formula bar commit, inline double-click edit on canvas, keyboard navigation, and undo/redo
+3. Error modes (`#CYCLE!`, `#NO_EXCEL`), revert/replace actions, cycle-first status prioritization, and fill-handle drag
+4. Sandbox security: `sandbox="allow-scripts"` opaque origin (`"null"`), blocked `document`/`window`/`fetch`/`XHR`/`WebSocket`/`importScripts` (including constructor escape), `#TIMEOUT!` termination (350 ms watchdog), and clean respawn recovery
 5. Real CSV file upload, CSV download export, tabs, sort, filter, and formatting
-6. **Stress — 50,000-row virtualized grid:** rapid scroll jumps across 50,000 rows (`0` → `320k` → `800k` → `1.599M` → `500k` → `0` → bottom row `>= 49,990`), asserting rendered DOM stays `< 320` `.bc-cell` nodes
-7. **Stress — 120-cell deep DAG & 2,500-row CSV import:** chained `A1 -> A2 -> ... -> A120` formula recalc (`< 300 ms`), root mutation cascade to `1119`, real file upload of a 2,500-row CSV, and live `range("E2:E2501").reduce(...)` aggregation (`8625000`)
-8. **Stress — UI/reconciler churn:** 15 rapid edits, toggling all 5 menus + dismiss, 5 tab switches, and 15 undo steps back to `$5,184.00` / `$57,538.20`
-9. **Stress — 500,000-row virtualized grid & sparse 500k range:** rapid jumps across `16,000,028 px` `scrollHeight` (`maxCells=225`), exact `0 px` sticky-header and bottom-row alignment at row `500,000`, live edit at `E500000`, and `range("E2:E500001").reduce(...)` (`55.7 ms`). Chromium clamps CSS height at `33,554,428 px` (~1.04M rows at 32 px/row); dense 500k populated rows with formulas currently hit `#TIMEOUT!` because `recalc()` clones the full `cells` map via `postMessage`.
+6. **Stress — 50,000-row virtualized `<canvas>` grid:** rapid scroll jumps across 50,000 rows asserting `0` DOM `.bc-row`/`.bc-cell` nodes
+7. **Stress — 120-cell deep DAG & 2,500-row CSV import**
+8. **Stress — UI/reconciler churn** (15 rapid edits, menu toggles, tab switches, 15 undos)
+9. **Stress — 500,000-row virtualized `<canvas>` grid (`16M px`) & sparse 500k `range()`**
+10. Drag-to-select ranges on canvas, reverse drag, `Shift+Arrow`, TSV copy, and multi-cell delete/undo
+11. Custom Google Sheets-style cell context menu on canvas, selection preservation, clamping, Cut/Undo, Filter, Bold & dismiss
+12. Custom Google Sheets-style sheet-tab context menu (Delete, Duplicate, Rename, Move left/right)
+13. Auto-grow sparse rows & edge auto-scroll on fill-handle drag, inline `Enter`, and `ArrowDown`
+14. **Stress — Blood WASM native engine at 20,000 live formulas + 5,000-deep dependency chain** (zero recursion overflow, incremental `OP_PATCH` delta edit)
+15. **Stress — Tier-2 JS sandbox worker at 15,000 live formulas + 3,000-deep dependency chain** (mixed with arbitrary JS expression, incremental `patch` delta edit, clean promotion back to Blood WASM)
+16. **Stress — Blood WASM 150,000 live formulas (flat arenas) + native Blood CSV parse, iterative merge sort & RFC-4180 export**
+17. **Blood `blood-web` v4 keyed DOM renderer mode** (switches via View menu, verifies `__bh` handles on `#bc-scroller`, `.bc-row`, `.bc-cell`, `.bc-fill-knob`, `.bc-popover`, and `.bc-import-card`, plus preserved scroll identity across edits)
+18. **Sync-ready op log (`BCS1`):** `commitOp` → `subscribeOps` → binary `encodeOpsBinary` / `decodeOpsBinary` round-trip → Lamport LWW stale rejection & newer win → snapshot export/import convergence
+19. **All 3 grid renderer modes:** switches cleanly between `canvas` (default), `blood-bwc2` (non-empty `BWC2` binary frames), and `dom` (keyed DOM rows/cells) with zero console or page errors
 
-See [`BLOOD_NOTES.md`](./BLOOD_NOTES.md) for upstream `anomalyco/blood` and `anomalyco/blood-web` issues worth filing on GitHub.
+See [`BLOOD_NOTES.md`](./BLOOD_NOTES.md) for audited upstream `anomalyco/blood` and `anomalyco/blood-web` bugs and limitations worth filing on GitHub.

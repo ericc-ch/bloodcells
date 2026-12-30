@@ -5,7 +5,7 @@ Package {
     entry: "bloodcells.bw_call"
     caps: []
     test_caps: []
-    ffi: Ffi { symbols: ["bw_call"] }
+    ffi: Ffi { symbols: ["bw_call", "bc_calc"] }
     deps: [
         Dep { name: "web" }
     ]

@@ -1,14 +1,93 @@
-/// Bloodcells — blood-web v4 WASM shell + command bus for the sparse JS-formula spreadsheet.
+/// Bloodcells — blood-web v4 WASM application (full chrome + keyed virtualized grid + overlays).
 ///
-/// Renders the chrome (header, menus, toolbar, formula bar, sheet tabs, status summary, and share
-/// dialog) inside a freestanding `wasm32-unknown-unknown` island and communicates with the sparse
-/// JavaScript DAG engine through `Cmds.canvas2d` (`OP_CMD_CAP`).
+/// Renders the entire application DOM (header, menus, toolbar, formula bar, virtualized spreadsheet
+/// grid, inline cell editor, fill handle, CSV dropzone card, #CYCLE!/#NO_EXCEL popovers, sheet tabs,
+/// status summary, and share dialog) inside a freestanding `wasm32-unknown-unknown` island.
+/// Communicates with the thin browser-API adapter (`public/bloodcells-engine.js`) via
+/// `Cmds.canvas2d` (`OP_CMD_CAP`), `#bc-sync-input`, and `#bc-grid-sync-input`.
 namespace bloodcells
 
 @derive(Eq, Show, Default, web.Wire)
 pub struct SheetTab {
     pub id: str = ""
     pub name: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct GridCol {
+    pub letter: str = ""
+    pub style: str = ""
+    pub active: bool = false
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct GridCell {
+    pub key: str = ""
+    pub cls: str = ""
+    pub style: str = ""
+    pub text: str = ""
+    pub editing: bool = false
+    pub has_knob: bool = false
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct GridRow {
+    pub row_num: str = ""
+    pub cls: str = ""
+    pub style: str = ""
+    pub hdr_cls: str = ""
+    pub cells: Vec<GridCell> = []
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct GridState {
+    pub spacer_style: str = "width: 1276px; height: 732px"
+    pub layer_style: str = "transform-origin: top left"
+    pub hdr_style: str = "width: 1276px"
+    pub cols: Vec<GridCol> = []
+    pub rows: Vec<GridRow> = []
+    pub show_import: bool = false
+    pub cycle_key: str = ""
+    pub cycle_chain: str = ""
+    pub cycle_style: str = ""
+    pub excel_key: str = ""
+    pub excel_style: str = ""
+    pub canvas_w: str = "1280"
+    pub canvas_h: str = "640"
+    pub canvas_dpr: str = "1"
+    pub scroll_x: str = "0"
+    pub scroll_y: str = "0"
+    pub active_key: str = "E2"
+    pub col_widths: str = ""
+    pub row_offset_y: str = "28"
+    pub zoom_str: str = "1"
+    pub gridlines: bool = true
+}
+
+priv fn empty_grid() -> GridState {
+    GridState {
+        spacer_style: "width: 1276px; height: 732px",
+        layer_style: "transform-origin: top left",
+        hdr_style: "width: 1276px",
+        cols: [],
+        rows: [],
+        show_import: false,
+        cycle_key: "",
+        cycle_chain: "",
+        cycle_style: "",
+        excel_key: "",
+        excel_style: "",
+        canvas_w: "1280",
+        canvas_h: "640",
+        canvas_dpr: "1",
+        scroll_x: "0",
+        scroll_y: "0",
+        active_key: "E2",
+        col_widths: "",
+        row_offset_y: "28",
+        zoom_str: "1",
+        gridlines: true,
+    }
 }
 
 @derive(Eq, Show, Default, web.Wire)
@@ -33,9 +112,12 @@ pub struct State {
     pub can_undo: bool = false
     pub can_redo: bool = false
     pub mode: str = "main"
+    pub render_mode: str = "canvas"
     pub editing_formula: bool = false
     pub toast: str = ""
     pub sync_buf: str = ""
+    pub grid_sync_buf: str = ""
+    pub grid: GridState = empty_grid()
 }
 
 pub enum Msg {
@@ -53,6 +135,7 @@ pub enum Msg {
     CopyShare
     CloseShare
     SyncFromEngine(str)
+    SyncGrid(str)
     DismissToast
 }
 
@@ -82,9 +165,12 @@ pub fn init(move _p: web.Empty) -> State {
         can_undo: false,
         can_redo: false,
         mode: "main",
+        render_mode: "canvas",
         editing_formula: false,
         toast: "",
         sync_buf: "",
+        grid_sync_buf: "",
+        grid: empty_grid(),
     }
 }
 
@@ -110,7 +196,7 @@ priv fn parse_tabs(csv: str) -> Vec<SheetTab> {
 }
 
 priv fn apply_sync(mut s: State, payload: str) {
-    // Unit-separator (\x1f) delimited sync frame from sparse JS DAG engine:
+    // Unit-separator (\x1f) delimited chrome sync frame from engine adapter:
     // 0 doc_name, 1 row_label, 2 active_cell, 3 formula, 4 formula_meta, 5 formula_is_error,
     // 6 status_text, 7 status_is_error, 8 active_tab, 9 tabs csv, 10 zoom_pct,
     // 11 is_bold, 12 is_italic, 13 align, 14 can_undo, 15 can_redo, 16 mode, 17 toast
@@ -139,6 +225,355 @@ priv fn apply_sync(mut s: State, payload: str) {
     if parts.len() > 15u64 { s.can_redo = parts[15] == "1" }
     if parts.len() > 16u64 && !parts[16].is_empty() { s.mode = parts[16].clone() }
     if parts.len() > 17u64 { s.toast = parts[17].clone() }
+    if parts.len() > 18u64 && !parts[18].is_empty() { s.render_mode = parts[18].clone() }
+}
+
+priv fn apply_grid_sync(mut g: GridState, payload: str) {
+    // Delimited visible-viewport grid frame (only ~25 visible rows x 9 cols):
+    // \x1f sections: 0 spacer_style, 1 layer_style, 2 hdr_style, 3 cols, 4 rows,
+    //                5 show_import, 6 cycle_key, 7 cycle_chain, 8 cycle_style,
+    //                9 excel_key, 10 excel_style
+    let sec = payload.split("\x1f")
+    if sec.len() < 5u64 { return }
+    g.spacer_style = sec[0].clone()
+    g.layer_style = sec[1].clone()
+    g.hdr_style = sec[2].clone()
+
+    let cols: Vec<GridCol> = []
+    if !sec[3].is_empty() {
+        let col_items = sec[3].split("\x1e")
+        for i in 0..col_items.len() {
+            let cf = col_items[i].split("\x1c")
+            if cf.len() >= 3u64 {
+                cols.push(GridCol {
+                    letter: cf[0].clone(),
+                    style: cf[1].clone(),
+                    active: cf[2] == "1",
+                })
+            }
+        }
+    }
+    g.cols = move cols
+
+    let rows: Vec<GridRow> = []
+    if !sec[4].is_empty() {
+        let row_items = sec[4].split("\x1e")
+        for i in 0..row_items.len() {
+            let rf = row_items[i].split("\x1d")
+            if rf.len() >= 4u64 {
+                let cells: Vec<GridCell> = []
+                let ci: u64 = 4u64
+                while ci < rf.len() {
+                    let cf = rf[ci].split("\x1c")
+                    if cf.len() >= 6u64 {
+                        cells.push(GridCell {
+                            key: cf[0].clone(),
+                            cls: cf[1].clone(),
+                            style: cf[2].clone(),
+                            text: cf[3].clone(),
+                            editing: cf[4] == "1",
+                            has_knob: cf[5] == "1",
+                        })
+                    }
+                    ci += 1u64
+                }
+                rows.push(GridRow {
+                    row_num: rf[0].clone(),
+                    cls: rf[1].clone(),
+                    style: rf[2].clone(),
+                    hdr_cls: rf[3].clone(),
+                    cells: move cells,
+                })
+            }
+        }
+    }
+    g.rows = move rows
+
+    if sec.len() > 5u64 { g.show_import = sec[5] == "1" } else { g.show_import = false }
+    if sec.len() > 6u64 { g.cycle_key = sec[6].clone() } else { g.cycle_key = "" }
+    if sec.len() > 7u64 { g.cycle_chain = sec[7].clone() } else { g.cycle_chain = "" }
+    if sec.len() > 8u64 { g.cycle_style = sec[8].clone() } else { g.cycle_style = "" }
+    if sec.len() > 9u64 { g.excel_key = sec[9].clone() } else { g.excel_key = "" }
+    if sec.len() > 10u64 { g.excel_style = sec[10].clone() } else { g.excel_style = "" }
+    if sec.len() > 11u64 {
+        let meta = sec[11].split(",")
+        if meta.len() >= 8u64 {
+            g.canvas_w = meta[0].clone()
+            g.canvas_h = meta[1].clone()
+            g.canvas_dpr = meta[2].clone()
+            g.scroll_x = meta[3].clone()
+            g.scroll_y = meta[4].clone()
+            g.active_key = meta[5].clone()
+            g.gridlines = meta[6] != "0"
+            g.zoom_str = meta[7].clone()
+        }
+    }
+    if sec.len() > 12u64 { g.col_widths = sec[12].clone() }
+}
+
+priv fn parse_i32_simple(s: str, fallback: i32) -> i32 {
+    let b = std.bytes.of_str(s.trim())
+    if b.len() == 0u64 { return fallback }
+    let i: u64 = 0u64
+    let neg = false
+    if b[0u64] == 45u8 { neg = true; i = 1u64 }
+    let val: i32 = 0i32
+    let any = false
+    while i < b.len() {
+        let ch = b[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            val = val * 10i32 + (ch - 48u8).to_i32()
+            any = true
+        } else if ch == 46u8 {
+            break
+        } else {
+            return fallback
+        }
+        i += 1u64
+    }
+    if !any { return fallback }
+    if neg { -val } else { val }
+}
+
+priv fn parse_px_attr(style: str, key: str, fallback: i32) -> i32 {
+    let parts = style.split(";")
+    for i in 0..parts.len() {
+        let seg = parts[i].trim()
+        if seg.starts_with(key) {
+            let rest = seg.split(":")
+            if rest.len() >= 2u64 {
+                let raw = rest[1].trim()
+                let num_parts = raw.split("px")
+                if num_parts.len() >= 1u64 {
+                    return parse_i32_simple(num_parts[0], fallback)
+                }
+            }
+        }
+    }
+    fallback
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    let parts = hay.split(needle)
+    parts.len() > 1u64
+}
+
+priv fn parse_f32_simple(s: str, fallback: f32) -> f32 {
+    let b = std.bytes.of_str(s.trim())
+    if b.len() == 0u64 { return fallback }
+    let i: u64 = 0u64
+    let neg = false
+    if b[0u64] == 45u8 { neg = true; i = 1u64 }
+    let int_p: f32 = 0.0f32
+    let frac_p: f32 = 0.0f32
+    let div: f32 = 1.0f32
+    let in_frac = false
+    let any = false
+    while i < b.len() {
+        let ch = b[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            let d = (ch - 48u8).to_f32()
+            if in_frac {
+                div = div * 10.0f32
+                frac_p = frac_p + d / div
+            } else {
+                int_p = int_p * 10.0f32 + d
+            }
+            any = true
+        } else if ch == 46u8 && !in_frac {
+            in_frac = true
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    if !any { return fallback }
+    let v = int_p + frac_p
+    if neg { -v } else { v }
+}
+
+/// Emits a real `BWC2` v1 binary Canvas 2D command buffer using `blood-web`'s `web.Canvas2d`
+/// encoder for the visible viewport when `render_mode == "blood-bwc2"`.
+priv fn emit_bwc2_grid(g: GridState, mut c: web.Cmds<Msg>) {
+    let vw = parse_f32_simple(g.canvas_w, 1280.0f32)
+    let vh = parse_f32_simple(g.canvas_h, 640.0f32)
+    let dpr = parse_f32_simple(g.canvas_dpr, 1.0f32)
+    let sx = parse_f32_simple(g.scroll_x, 0.0f32)
+    let sy = parse_f32_simple(g.scroll_y, 0.0f32)
+    let row_hdr_w: f32 = 48.0f32
+    let col_hdr_h: f32 = 28.0f32
+    let row_h: f32 = 32.0f32
+
+    let cv = web.Canvas2d.new()
+    cv.size(vw, vh, dpr)
+    cv.fill_style("#FFFFFF")
+    cv.fill_rect(0.0f32, 0.0f32, vw, vh)
+
+    // Pre-parse column widths from g.cols styles
+    let col_w: Vec<f32> = []
+    let col_x: Vec<f32> = []
+    let acc_x: f32 = row_hdr_w - sx
+    for ci in 0..g.cols.len() {
+        let w = parse_px_attr(g.cols[ci].style, "width", 120i32).to_f32()
+        col_x.push(acc_x)
+        col_w.push(w)
+        acc_x = acc_x + w
+    }
+
+    // Draw visible body rows
+    cv.text_baseline(1u8) // middle
+    for ri in 0..g.rows.len() {
+        let row = g.rows[ri]
+        let top_abs = parse_px_attr(row.style, "top", 28i32).to_f32()
+        let y = top_abs - sy
+        if y + row_h < col_hdr_h || y > vh { continue }
+        let is_total = str_contains(row.cls, "is-total")
+
+        // Row background
+        if is_total {
+            cv.fill_style("#FAFAFA")
+            cv.fill_rect(row_hdr_w, y, vw - row_hdr_w, row_h)
+            cv.fill_style("#D4D4D4")
+            cv.fill_rect(row_hdr_w, y, vw - row_hdr_w, 1.0f32)
+        }
+        if g.gridlines {
+            cv.fill_style("#ECECEC")
+            cv.fill_rect(0.0f32, y + row_h - 1.0f32, vw, 1.0f32)
+        }
+
+        // Cells
+        for ci in 0..row.cells.len() {
+            if ci >= col_w.len() { break }
+            let cell = row.cells[ci]
+            let x = col_x[ci]
+            let w = col_w[ci]
+            if x + w < row_hdr_w || x > vw { continue }
+
+            let is_act = str_contains(cell.cls, "is-active")
+            let is_sel = str_contains(cell.cls, "is-selected")
+            let is_cycle = str_contains(cell.cls, "is-cycle-err")
+            let is_excel = str_contains(cell.cls, "is-excel-err")
+            let is_fill = str_contains(cell.cls, "is-fill-preview")
+            let is_neg = str_contains(cell.cls, "is-neg")
+            let is_muted = str_contains(cell.cls, "is-muted")
+            let is_mono = str_contains(cell.cls, "is-mono")
+            let is_bold = str_contains(cell.cls, "is-bold")
+            let is_italic = str_contains(cell.cls, "is-italic")
+            let is_right = str_contains(cell.cls, "align-right")
+            let is_center = str_contains(cell.cls, "align-center")
+
+            if is_excel {
+                cv.fill_style("#FEF2F2")
+                cv.fill_rect(x, y, w, row_h - 1.0f32)
+            } else if is_fill && !is_act {
+                cv.fill_style("#FAFAFA")
+                cv.fill_rect(x, y, w, row_h - 1.0f32)
+            } else if is_sel && !is_act {
+                cv.fill_rgba(17u8, 17u8, 17u8, 0.06f32)
+                cv.fill_rect(x, y, w, row_h - 1.0f32)
+            }
+
+            if g.gridlines {
+                cv.fill_style("#ECECEC")
+                cv.fill_rect(x + w - 1.0f32, y, 1.0f32, row_h)
+            }
+
+            if !cell.text.is_empty() && !cell.editing {
+                cv.save()
+                cv.begin_path()
+                cv.rect(x + 4.0f32, y, w - 8.0f32, row_h)
+                cv.clip()
+                let f_style = if is_italic { "italic " } else { "" }
+                let f_wt = if is_bold || is_act || is_cycle { "600 " } else if is_excel { "500 " } else { "400 " }
+                let f_fam = if is_mono || is_cycle || is_excel { "'JetBrains Mono', ui-monospace, monospace" } else { "Plus Jakarta Sans, system-ui, sans-serif" }
+                let f_sz = if is_muted { "11.5px " } else { "12px " }
+                let font_spec = "${f_style}${f_wt}${f_sz}${f_fam}"
+                cv.font(font_spec)
+                if is_cycle || is_excel || is_neg {
+                    cv.fill_style("#C81E1E")
+                } else if is_muted || (is_fill && !is_act) {
+                    cv.fill_style("#8C8C8C")
+                } else {
+                    cv.fill_style("#111111")
+                }
+                let tx = if is_right {
+                    cv.text_align(2u8)
+                    x + w - 10.0f32
+                } else if is_center {
+                    cv.text_align(1u8)
+                    x + w * 0.5f32
+                } else {
+                    cv.text_align(0u8)
+                    x + 10.0f32
+                }
+                cv.fill_text(cell.text, tx, y + row_h * 0.5f32)
+                cv.restore()
+            }
+
+            if is_cycle {
+                cv.stroke_style("#C81E1E")
+                cv.line_width(1.6f32)
+                cv.stroke_rect(x + 0.8f32, y + 0.8f32, w - 1.6f32, row_h - 1.6f32)
+            } else if is_excel {
+                cv.stroke_style("#FCA5A5")
+                cv.line_width(1.0f32)
+                cv.stroke_rect(x + 0.5f32, y + 0.5f32, w - 1.0f32, row_h - 1.0f32)
+            } else if is_act {
+                cv.stroke_style("#111111")
+                cv.line_width(1.8f32)
+                cv.stroke_rect(x + 0.9f32, y + 0.9f32, w - 1.8f32, row_h - 1.8f32)
+            }
+        }
+
+        // Row header (sticky left)
+        let row_act = str_contains(row.hdr_cls, "is-active")
+        cv.fill_style(if row_act { "#ECECEC" } else { "#FAFAFA" })
+        cv.fill_rect(0.0f32, y, row_hdr_w, row_h)
+        cv.fill_style("#ECECEC")
+        cv.fill_rect(row_hdr_w - 1.0f32, y, 1.0f32, row_h)
+        if g.gridlines {
+            cv.fill_rect(0.0f32, y + row_h - 1.0f32, row_hdr_w, 1.0f32)
+        }
+        cv.font(if row_act { "700 11px 'JetBrains Mono', ui-monospace, monospace" } else { "400 11px 'JetBrains Mono', ui-monospace, monospace" })
+        cv.fill_style(if row_act { "#111111" } else { "#8C8C8C" })
+        cv.text_align(1u8)
+        cv.fill_text(row.row_num, row_hdr_w * 0.5f32, y + row_h * 0.5f32)
+    }
+
+    // Column header bar (sticky top)
+    cv.fill_style("#FAFAFA")
+    cv.fill_rect(0.0f32, 0.0f32, vw, col_hdr_h)
+    cv.font("500 11px Plus Jakarta Sans, system-ui, sans-serif")
+    cv.text_align(1u8)
+    for ci in 0..g.cols.len() {
+        let col = g.cols[ci]
+        let x = col_x[ci]
+        let w = col_w[ci]
+        if x + w < row_hdr_w || x > vw { continue }
+        if col.active {
+            cv.fill_style("#ECECEC")
+            cv.fill_rect(x, 0.0f32, w, col_hdr_h)
+            cv.font("700 11px Plus Jakarta Sans, system-ui, sans-serif")
+            cv.fill_style("#111111")
+        } else {
+            cv.font("500 11px Plus Jakarta Sans, system-ui, sans-serif")
+            cv.fill_style("#555555")
+        }
+        cv.fill_text(col.letter, x + w * 0.5f32, col_hdr_h * 0.5f32)
+        cv.fill_style("#ECECEC")
+        cv.fill_rect(x + w - 1.0f32, 0.0f32, 1.0f32, col_hdr_h)
+    }
+
+    // Corner cell
+    cv.fill_style("#FAFAFA")
+    cv.fill_rect(0.0f32, 0.0f32, row_hdr_w, col_hdr_h)
+    cv.fill_style("#ECECEC")
+    cv.fill_rect(row_hdr_w - 1.0f32, 0.0f32, 1.0f32, col_hdr_h)
+    cv.fill_style("#D4D4D4")
+    cv.fill_rect(0.0f32, col_hdr_h - 1.0f32, vw, 1.0f32)
+
+    let bytes = cv.to_vec()
+    c.canvas2d("#bc-grid-host", bytes)
 }
 
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
@@ -178,6 +613,9 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             } else if act == "align-left" || act == "align-center" || act == "align-right" {
                 s.align = if act == "align-left" { "left" } else if act == "align-center" { "center" } else { "right" }
                 emit(mut c, "action:${act}")
+            } else if act == "renderer-canvas" || act == "renderer-bwc2" || act == "renderer-dom" {
+                s.render_mode = if act == "renderer-canvas" { "canvas" } else if act == "renderer-bwc2" { "blood-bwc2" } else { "dom" }
+                emit(mut c, "renderer:${s.render_mode}")
             } else {
                 emit(mut c, "action:${act}")
             }
@@ -226,6 +664,12 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .SyncFromEngine(payload) => {
             apply_sync(mut s, payload)
+        },
+        .SyncGrid(payload) => {
+            apply_grid_sync(mut s.grid, payload)
+            if s.render_mode == "blood-bwc2" {
+                emit_bwc2_grid(s.grid, mut c)
+            }
         },
         .DismissToast => {
             s.toast = ""
@@ -280,6 +724,10 @@ priv fn draw_menu_btn(name: str, open: str, mut v: web.View<Msg>) {
                     menu_item("Zoom 100%", "", "zoom-100", mut v)
                     menu_item("Zoom 115%", "", "zoom-115", mut v)
                     menu_item("Toggle gridlines", "", "toggle-gridlines", mut v)
+                    v.leaf("div", class: "bc-menu-sep")
+                    menu_item("Grid: Canvas 2D", "", "renderer-canvas", mut v)
+                    menu_item("Grid: Blood BWC2 Canvas", "", "renderer-bwc2", mut v)
+                    menu_item("Grid: Keyed DOM", "", "renderer-dom", mut v)
                 } else if name == "Data" {
                     menu_item("Sort ascending", "", "sort-asc", mut v)
                     menu_item("Sort descending", "", "sort-desc", mut v)
@@ -460,6 +908,146 @@ priv fn draw_formula_bar(s: State, mut v: web.View<Msg>) {
     }
 }
 
+priv fn draw_grid_overlays(g: GridState, mut v: web.View<Msg>) {
+    v.div(key: "bc-overlay-layer", id: "bc-overlay-layer", class: "bc-overlay-layer") { v =>
+        if g.show_import {
+            v.div(key: "bc-import-card", class: "bc-import-card") { v =>
+                v.el("h2", class: "bc-import-title") { v => v.text("Drop a CSV or TSV file") }
+                v.p(class: "bc-import-desc") { v =>
+                    v.text("Empty cells take no memory. Every cell evaluates as plain JavaScript.")
+                }
+                v.div(class: "bc-import-actions") { v =>
+                    v.el("button", key: "bc-choose-file", id: "bc-choose-file", class: "bc-link-btn is-primary") { v =>
+                        v.attr("type", "button")
+                        v.on_click(.Action("import-csv"))
+                        v.text("Choose file")
+                    }
+                    v.el("button", key: "bc-load-50k", id: "bc-load-50k", class: "bc-link-btn is-muted") { v =>
+                        v.attr("type", "button")
+                        v.on_click(.Action("load-50k"))
+                        v.text("Load 50,000-row sample")
+                    }
+                }
+                v.leaf("div", class: "bc-import-rule")
+                v.div(class: "bc-import-foot") { v =>
+                    v.span { v => v.text("Sparse storage") }
+                    v.span { v => v.text("Dynamic dependency DAG") }
+                    v.span { v => v.text("TSV clipboard") }
+                }
+            }
+            return
+        }
+
+        if !g.cycle_key.is_empty() {
+            let ctitle = "Circular reference in ${g.cycle_key}"
+            let rev_act = "revert-cell:${g.cycle_key}"
+            v.div(key: "bc-pop-cycle", class: "bc-popover is-cycle") { v =>
+                v.attr("style", g.cycle_style)
+                v.leaf("div", class: "bc-pop-bar is-red")
+                v.div(class: "bc-pop-body") { v =>
+                    v.div(class: "bc-pop-title") { v => v.text(ctitle) }
+                    v.div(class: "bc-pop-chain") { v => v.text(g.cycle_chain) }
+                    v.div(class: "bc-pop-desc") { v => v.text("Recalculation stopped for this branch.") }
+                    v.div(class: "bc-pop-actions") { v =>
+                        v.el("button", class: "bc-link-btn is-primary") { v =>
+                            v.attr("type", "button")
+                            v.on_click(.Action(rev_act.clone()))
+                            v.text("Revert cell")
+                        }
+                        v.span(class: "bc-pop-esc") { v => v.text("or press Esc") }
+                    }
+                }
+            }
+        }
+
+        if !g.excel_key.is_empty() {
+            let rep_act = "replace-js:${g.excel_key}"
+            v.div(key: "bc-pop-excel", class: "bc-popover is-excel") { v =>
+                v.attr("style", g.excel_style)
+                v.leaf("div", class: "bc-pop-bar is-dark")
+                v.div(class: "bc-pop-body") { v =>
+                    v.div(class: "bc-pop-title") { v => v.text("Bloodcells only runs JavaScript") }
+                    v.div(class: "bc-pop-hint") { v => v.text("Try: range(\"E2:E11\").reduce((a, b) => a + b, 0)") }
+                    v.div(class: "bc-pop-actions") { v =>
+                        v.el("button", class: "bc-link-btn is-primary") { v =>
+                            v.attr("type", "button")
+                            v.on_click(.Action(rep_act.clone()))
+                            v.text("Replace with JS")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_grid(s: State, mut v: web.View<Msg>) {
+    // Stable keys on #bc-grid-host, #bc-scroller, and #bc-spacer preserve scrollTop (up to 1M rows!).
+    // In "canvas" (default) and "blood-bwc2" modes, a single DPR-scaled sticky <canvas> renders
+    // only the visible viewport — zero DOM row nodes. In "dom" mode, blood-web diffs keyed rows.
+    let g = s.grid
+    let is_dom = s.render_mode == "dom"
+    v.el("main", key: "bc-grid-host", id: "bc-grid-host", class: "bc-grid-host") { v =>
+        v.div(key: "bc-scroller", id: "bc-scroller", class: "bc-scroller") { v =>
+            v.div(key: "bc-spacer", id: "bc-spacer", class: "bc-spacer") { v =>
+                v.attr("style", g.spacer_style)
+                if is_dom {
+                    v.div(key: "bc-grid-layer", id: "bc-grid-layer", class: "bc-grid-layer") { v =>
+                        v.attr("style", g.layer_style)
+                        v.div(key: "bc-col-hdr-row", class: "bc-col-hdr-row") { v =>
+                            v.attr("style", g.hdr_style)
+                            v.leaf("div", key: "bc-corner", class: "bc-corner")
+                            for ci in 0..g.cols.len() {
+                                let col = g.cols[ci]
+                                let col_key = "col-${ci}"
+                                let col_cls = if col.active { "bc-col-hdr is-active" } else { "bc-col-hdr" }
+                                v.div(key: col_key, class: col_cls) { v =>
+                                    v.attr("style", col.style)
+                                    v.text(col.letter)
+                                }
+                            }
+                        }
+                        for ri in 0..g.rows.len() {
+                            let row = g.rows[ri]
+                            let rkey = "r-${row.row_num}"
+                            v.div(key: rkey, class: row.cls) { v =>
+                                v.attr("style", row.style)
+                                v.div(class: row.hdr_cls) { v => v.text(row.row_num) }
+                                for ci in 0..row.cells.len() {
+                                    let cell = row.cells[ci]
+                                    let ckey = "c-${cell.key}"
+                                    v.div(key: ckey, class: cell.cls) { v =>
+                                        v.attr("style", cell.style)
+                                        v.attr("data-cell", cell.key)
+                                        if cell.editing {
+                                            let edkey = "ed-${cell.key}"
+                                            v.el("input", key: edkey, class: "bc-cell-editor") { v =>
+                                                v.attr("type", "text")
+                                                v.value(cell.text)
+                                            }
+                                        } else {
+                                            v.span(class: "bc-cell-text") { v => v.text(cell.text) }
+                                        }
+                                        if cell.has_knob {
+                                            v.leaf("div", class: "bc-fill-knob")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    v.el("canvas", key: "bc-grid-canvas", id: "bc-grid-canvas", class: "bc-grid-canvas") { v =>
+                        v.attr("data-renderer", s.render_mode)
+                        v.attr("data-active-cell", s.active_cell)
+                    }
+                }
+                draw_grid_overlays(g, mut v)
+            }
+        }
+    }
+}
+
 priv fn draw_tabs(s: State, mut v: web.View<Msg>) {
     v.footer(class: "bc-tabbar") { v =>
         v.div(class: "bc-tabs") { v =>
@@ -494,7 +1082,7 @@ priv fn draw_share_modal(s: State, mut v: web.View<Msg>) {
             v.on(web.CLICK, stop: true) { _ev => .None }
             v.div(class: "bc-modal__title") { v => v.text("Share ${s.doc_name}") }
             v.p(class: "bc-modal__desc") { v =>
-                v.text("Bloodcells runs locally in WebAssembly (blood-web v4) and plain JavaScript. Export a CSV or copy your workbook link.")
+                v.text("Bloodcells runs locally in Blood WebAssembly (blood-web v4 + native calc/CSV/sort engine). Export a CSV or copy your workbook link.")
             }
             v.div(class: "bc-modal__actions") { v =>
                 let copy_label = if s.share_copied { "Link copied" } else { "Copy link" }
@@ -520,7 +1108,7 @@ priv fn draw_share_modal(s: State, mut v: web.View<Msg>) {
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
     v.div(class: "bc-app") { v =>
-        // Hidden sync input so the JS sparse DAG engine can push live metadata into Blood state.
+        // Hidden sync input for chrome/toolbar/status metadata from the thin browser adapter.
         v.el("input", key: "bc-sync-input", id: "bc-sync-input", class: "bc-sr-only", label: "Engine sync") { v =>
             v.attr("type", "text")
             v.attr("aria-hidden", "true")
@@ -530,12 +1118,20 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                 if ev.composing { .None } else { .Some(.SyncFromEngine(ev.value.clone())) }
             }
         }
+        // Dedicated hidden sync input for visible viewport grid frames (keeps scroll ticks tiny).
+        v.el("input", key: "bc-grid-sync-input", id: "bc-grid-sync-input", class: "bc-sr-only", label: "Grid sync") { v =>
+            v.attr("type", "text")
+            v.attr("aria-hidden", "true")
+            v.attr("tabindex", "-1")
+            v.value(s.grid_sync_buf)
+            v.on(web.INPUT) { ev =>
+                if ev.composing { .None } else { .Some(.SyncGrid(ev.value.clone())) }
+            }
+        }
         draw_header(s, mut v)
         draw_toolbar(s, mut v)
         draw_formula_bar(s, mut v)
-        // Host container for the sparse virtualized spreadsheet grid driven via Cmds.canvas2d.
-        // Kept at a fixed sibling index with a stable key so menu/modal toggles never remount it.
-        v.leaf("main", key: "bc-grid-host", id: "bc-grid-host", class: "bc-grid-host")
+        draw_grid(s, mut v)
         draw_tabs(s, mut v)
         v.div(key: "bc-overlays", class: "bc-overlays") { v =>
             if !s.menu_open.is_empty() {
