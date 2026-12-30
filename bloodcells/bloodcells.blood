@@ -533,19 +533,22 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         draw_header(s, mut v)
         draw_toolbar(s, mut v)
         draw_formula_bar(s, mut v)
-        if !s.menu_open.is_empty() {
-            v.div(class: "bc-menu-dismiss") { v =>
-                v.on_click(.CloseMenu)
-            }
-        }
         // Host container for the sparse virtualized spreadsheet grid driven via Cmds.canvas2d.
-        v.leaf("main", id: "bc-grid-host", class: "bc-grid-host")
+        // Kept at a fixed sibling index with a stable key so menu/modal toggles never remount it.
+        v.leaf("main", key: "bc-grid-host", id: "bc-grid-host", class: "bc-grid-host")
         draw_tabs(s, mut v)
-        draw_share_modal(s, mut v)
-        if !s.toast.is_empty() {
-            v.div(class: "bc-toast") { v =>
-                v.on_click(.DismissToast)
-                v.text(s.toast)
+        v.div(key: "bc-overlays", class: "bc-overlays") { v =>
+            if !s.menu_open.is_empty() {
+                v.div(key: "bc-menu-dismiss", class: "bc-menu-dismiss") { v =>
+                    v.on_click(.CloseMenu)
+                }
+            }
+            draw_share_modal(s, mut v)
+            if !s.toast.is_empty() {
+                v.div(key: "bc-toast", class: "bc-toast") { v =>
+                    v.on_click(.DismissToast)
+                    v.text(s.toast)
+                }
             }
         }
     }

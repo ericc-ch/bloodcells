@@ -9,10 +9,11 @@ const ROW_HDR_W = 48;
 const ROW_H = 32;
 const COL_HDR_H = 28;
 const MIN_VISIBLE_ROWS = 22;
+const MAX_GRID_ROWS = 1000000;
 const REF_COLORS = [
   { border: "#2563EB", bg: "#EFF6FF" }, // ref 1 (B2)
   { border: "#B45309", bg: "#FFFBEB" }, // ref 2 (C2)
-  { border: "#737373", bg: "#E8E8E8" }, // ref 3 (D2)
+  { border: "#CFCFCF", bg: "#E8E8E8" }, // ref 3 (D2)
 ];
 const EXCEL_RE = /^\s*=\s*(SUM|AVG|AVERAGE|COUNT|COUNTA|IF|VLOOKUP|HLOOKUP|INDEX|MATCH|MIN|MAX|ROUND|CONCAT|LEFT|RIGHT|MID|LEN|SUMIF|COUNTIF|XLOOKUP)\s*\(/i;
 const CELL_REF_RE = /\bcell\s*\(\s*['"]([A-Z]+\d+)['"]\s*\)/gi;
@@ -65,6 +66,7 @@ function isFormula(raw) {
   if (EXCEL_RE.test(s) || s.startsWith("=")) return true;
   if (/\b(cell|range|sum|avg)\s*\(/.test(s)) return true;
   if (s.includes("=>") || /\bMath\./.test(s)) return true;
+  if (/^\s*\(\s*\(?/.test(s) && s.includes(")")) return true;
   return false;
 }
 
@@ -355,13 +357,120 @@ class BloodcellsEngine {
     this.contentEl = null;
     this.overlayEl = null;
     this.dragFill = null;
+    this.dragSelect = null;
+    this.autoScrollTimer = null;
+    this.lastPointer = { clientX: 0, clientY: 0 };
+    this.ctxMenuEl = null;
     this.mounted = false;
     this.lastScrollTop = 0;
     this.visibleStartRow = 1;
     this.visibleRowsCount = 26;
     this.rowOrderCache = null;
     this.syncSeq = 0;
+    this.worker = null;
+    this.sandboxFrame = null;
+    this.workerCodePromise = null;
+    this.workerReady = false;
+    this.workerReadyPromise = Promise.resolve();
+    this.workerSeq = 0;
+    this.workerTimer = null;
+    this.pendingRecalc = Promise.resolve();
+    this._onSandboxMessage = (ev) => this.handleSandboxMessage(ev);
+    this._pendingListeners = new Map();
+    window.addEventListener("message", this._onSandboxMessage);
+    this.initWorker();
     this.initHiddenFileInput();
+  }
+
+  getWorkerCode() {
+    if (!this.workerCodePromise) {
+      this.workerCodePromise = fetch("/formula-worker.js").then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.text();
+      });
+    }
+    return this.workerCodePromise;
+  }
+
+  buildSandboxSrcdoc() {
+    // Opaque null origin (no allow-same-origin) + strict CSP enforced by the browser engine.
+    const csp =
+      "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:; connect-src 'none'; img-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';";
+    return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${csp}"></head><body><script>(()=>{let w=null,src="";const spawn=()=>{if(w){try{w.terminate();}catch{}}if(!src)return;const u=URL.createObjectURL(new Blob([src],{type:"text/javascript"}));w=new Worker(u);URL.revokeObjectURL(u);w.onmessage=(m)=>parent.postMessage({__bcSandbox:1,payload:m.data},"*");w.onerror=(e)=>parent.postMessage({__bcSandbox:1,payload:{type:"error",message:String(e.message||e)}},"*");};window.addEventListener("message",(e)=>{if(e.source!==parent)return;const d=e.data;if(!d||!d.__bcHost)return;if(d.type==="boot"){src=String(d.code||"");spawn();}else if(d.type==="eval"){if(!w)spawn();if(w)w.postMessage(d.payload);}else if(d.type==="reset"){spawn();}});parent.postMessage({__bcSandbox:1,payload:{type:"bridge-ready"}},"*");})();</script></body></html>`;
+  }
+
+  handleSandboxMessage(ev) {
+    if (!this.sandboxFrame || ev.source !== this.sandboxFrame.contentWindow) return;
+    const msg = ev.data;
+    if (!msg || !msg.__bcSandbox) return;
+    const payload = msg.payload;
+    if (!payload) return;
+    if (payload.type === "bridge-ready") {
+      this.getWorkerCode()
+        .then((code) => {
+          if (this.sandboxFrame?.contentWindow) {
+            this.sandboxFrame.contentWindow.postMessage({ __bcHost: 1, type: "boot", code }, "*");
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    if (payload.type === "ready") {
+      this.workerReady = true;
+      const fn = this._pendingListeners.get("ready");
+      if (fn) {
+        this._pendingListeners.delete("ready");
+        fn();
+      }
+      return;
+    }
+    if (typeof payload.id === "number") {
+      const fn = this._pendingListeners.get(payload.id);
+      if (fn) {
+        this._pendingListeners.delete(payload.id);
+        fn(payload);
+      }
+    }
+  }
+
+  initWorker() {
+    this._pendingListeners.clear();
+    this.workerReady = false;
+    if (this.sandboxFrame) {
+      try {
+        this.sandboxFrame.remove();
+      } catch {}
+      this.sandboxFrame = null;
+    }
+    if (typeof document !== "undefined") {
+      const ifr = document.createElement("iframe");
+      ifr.id = "bc-formula-sandbox";
+      ifr.setAttribute("sandbox", "allow-scripts");
+      ifr.setAttribute("aria-hidden", "true");
+      ifr.tabIndex = -1;
+      ifr.style.display = "none";
+      ifr.srcdoc = this.buildSandboxSrcdoc();
+      this.sandboxFrame = ifr;
+      this.worker = ifr;
+      this.workerReadyPromise = new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this._pendingListeners.delete("ready");
+          this.workerReady = true;
+          resolve();
+        }, 4000);
+        this._pendingListeners.set("ready", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      document.body.appendChild(ifr);
+    } else {
+      this.workerReadyPromise = Promise.resolve();
+    }
+  }
+
+  whenIdle() {
+    return this.pendingRecalc;
   }
 
   initHiddenFileInput() {
@@ -384,8 +493,8 @@ class BloodcellsEngine {
 
   mount(el) {
     if (!el) return;
-    this.host = el;
     if (!this.mounted) {
+      this.host = el;
       this.mounted = true;
       this.buildShell();
       this.recalc(this.sheet);
@@ -393,6 +502,13 @@ class BloodcellsEngine {
       this.bindGlobalKeys();
       // Sync after current call stack so Blood's island dispatch completes cleanly
       setTimeout(() => this.syncToBlood(), 0);
+    } else if (el !== this.host || (this.scrollEl && !el.contains(this.scrollEl))) {
+      this.host = el;
+      if (this.scrollEl) {
+        this.host.innerHTML = "";
+        this.host.appendChild(this.scrollEl);
+        this.bindHostDropEvents(this.host);
+      }
     }
   }
 
@@ -421,6 +537,7 @@ class BloodcellsEngine {
     this.overlayEl = overlay;
 
     scroller.addEventListener("scroll", () => {
+      this.closeContextMenu();
       const st = scroller.scrollTop;
       if (Math.abs(st - this.lastScrollTop) >= ROW_H / 2) {
         this.lastScrollTop = st;
@@ -428,59 +545,100 @@ class BloodcellsEngine {
       }
     });
 
-    // Drag-and-drop CSV/TSV anywhere on the grid host
-    this.host.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      this.host.classList.add("is-dragover");
+    content.addEventListener("dblclick", (ev) => {
+      const cell = ev.target?.closest?.(".bc-cell[data-cell]");
+      if (!cell || ev.target.classList?.contains("bc-fill-knob") || ev.target.classList?.contains("bc-cell-editor")) return;
+      this.startInlineEdit(cell.dataset.cell);
     });
-    this.host.addEventListener("dragleave", (e) => {
-      if (!this.host.contains(e.relatedTarget)) this.host.classList.remove("is-dragover");
+
+    content.addEventListener("contextmenu", (ev) => {
+      if (this.sheet.showImportCard) return;
+      const cell = ev.target?.closest?.(".bc-cell[data-cell]");
+      if (!cell) return;
+      ev.preventDefault();
+      this.openContextMenu(cell.dataset.cell, ev.clientX, ev.clientY);
     });
-    this.host.addEventListener("drop", (e) => {
+
+    this.bindHostDropEvents(this.host);
+    this._bindClipboardAndFill();
+  }
+
+  bindHostDropEvents(hostEl) {
+    if (!hostEl || hostEl.__bcDropBound) return;
+    hostEl.__bcDropBound = true;
+    hostEl.addEventListener("dragover", (e) => {
       e.preventDefault();
-      this.host.classList.remove("is-dragover");
+      hostEl.classList.add("is-dragover");
+    });
+    hostEl.addEventListener("dragleave", (e) => {
+      if (!hostEl.contains(e.relatedTarget)) hostEl.classList.remove("is-dragover");
+    });
+    hostEl.addEventListener("drop", (e) => {
+      e.preventDefault();
+      hostEl.classList.remove("is-dragover");
       const file = e.dataTransfer?.files?.[0];
       if (file) this.importFile(file);
     });
+  }
 
-    // Clipboard copy/paste for TSV
+  _bindClipboardAndFill() {
+
+    // Clipboard cut/copy/paste for TSV
+    document.addEventListener("cut", (e) => {
+      if (this.isTextInputFocused()) return;
+      const sh = this.sheet;
+      const bounds = this.getSelectionBounds(sh);
+      const raw = this.getSelectionTsv(sh);
+      e.clipboardData?.setData("text/plain", raw);
+      e.preventDefault();
+      this.clearSelectedCells();
+      this.showToast(`Cut ${bounds.label}`);
+    });
     document.addEventListener("copy", (e) => {
       if (this.isTextInputFocused()) return;
       const sh = this.sheet;
-      const raw = this.getDisplayText(sh, sh.activeCell);
+      const bounds = this.getSelectionBounds(sh);
+      const raw = this.getSelectionTsv(sh);
       e.clipboardData?.setData("text/plain", raw);
       e.preventDefault();
-      this.showToast(`Copied ${sh.activeCell}`);
+      this.showToast(`Copied ${bounds.label}`);
     });
     document.addEventListener("paste", (e) => {
       if (this.isTextInputFocused()) return;
       const txt = e.clipboardData?.getData("text/plain");
       if (!txt) return;
       e.preventDefault();
-      if (txt.includes("\t") || txt.includes("\n")) {
-        const rows = parseDelimited(txt);
-        const start = parseKey(this.sheet.activeCell);
-        if (!start) return;
-        this.pushUndo();
-        this.sheet.showImportCard = false;
-        rows.forEach((cols, ri) => {
-          cols.forEach((val, ci) => {
-            if (ci < COLS) this.sheet.cells.set(keyOf(start.col + ci, start.row + ri), val);
-          });
-        });
-        this.sheet.rowCount = Math.max(this.sheet.rowCount, start.row + rows.length);
-        this.recalc(this.sheet);
-        this.render();
-        this.syncToBlood();
-        this.showToast(`Pasted ${rows.length} row(s)`);
-      } else {
-        this.setCellValue(this.sheet.activeCell, txt);
-      }
+      this.pasteText(txt);
     });
 
-    // Global pointer move/up for fill-handle drag
-    window.addEventListener("pointermove", (e) => this.onFillMove(e));
-    window.addEventListener("pointerup", () => this.onFillEnd());
+    // Dismiss custom context menu on outside mousedown or window resize; open sheet tab context menu on right-click
+    document.addEventListener("contextmenu", (e) => {
+      const tab = e.target?.closest?.(".bc-tab");
+      if (!tab) return;
+      e.preventDefault();
+      const name = tab.textContent?.trim();
+      const idx = this.sheets.findIndex((s) => s.name === name);
+      if (idx >= 0) this.openSheetContextMenu(idx, tab, e.clientX, e.clientY);
+    });
+    document.addEventListener("mousedown", (e) => {
+      if (this.ctxMenuEl && !this.ctxMenuEl.contains(e.target)) {
+        this.closeContextMenu();
+      }
+    });
+    window.addEventListener("resize", () => {
+      this.closeContextMenu();
+      this.closeTabRename();
+    });
+
+    // Global pointer move/up for range selection and fill-handle drag
+    window.addEventListener("pointermove", (e) => {
+      if (this.dragSelect) this.onSelectMove(e);
+      if (this.dragFill) this.onFillMove(e);
+    });
+    window.addEventListener("pointerup", () => {
+      if (this.dragSelect) this.onSelectEnd();
+      if (this.dragFill) this.onFillEnd();
+    });
   }
 
   isTextInputFocused() {
@@ -505,6 +663,16 @@ class BloodcellsEngine {
         return;
       }
       if (e.key === "Escape") {
+        if (this.ctxMenuEl) {
+          this.closeContextMenu();
+          return;
+        }
+        if (sh.selection) {
+          sh.selection = null;
+          this.render();
+          this.syncToBlood();
+          return;
+        }
         if (sh.errors.has(sh.activeCell) && sh.revertedBackup?.has(sh.activeCell)) {
           this.revertCell(sh.activeCell);
           return;
@@ -527,20 +695,39 @@ class BloodcellsEngine {
           return;
         }
         e.preventDefault();
+        const isArrow = e.key.startsWith("Arrow");
+        const maxC = 8; // visible columns A..I
+        if (isArrow && e.shiftKey) {
+          const curEnd = parseKey(sh.selection?.end || sh.activeCell) || pos;
+          let nc = curEnd.col;
+          let nr = curEnd.row;
+          if (e.key === "ArrowUp") nr = Math.max(1, nr - 1);
+          else if (e.key === "ArrowDown") nr = Math.min(MAX_GRID_ROWS, nr + 1);
+          else if (e.key === "ArrowLeft") nc = Math.max(0, nc - 1);
+          else if (e.key === "ArrowRight") nc = Math.min(maxC, nc + 1);
+          if (nr > this.getTotalRows() - 1) this.ensureRowCapacity(nr + 1);
+          const nextEnd = keyOf(nc, nr);
+          sh.selection = nextEnd === sh.activeCell ? null : { start: sh.activeCell, end: nextEnd };
+          this.scrollToRow(nr);
+          this.render();
+          this.syncToBlood();
+          return;
+        }
         let nc = pos.col;
         let nr = pos.row;
-        const maxR = Math.max(sh.virtualRows || sh.rowCount, 19);
         if (e.key === "ArrowUp") nr = Math.max(1, nr - 1);
-        else if (e.key === "ArrowDown") nr = Math.min(maxR, nr + 1);
+        else if (e.key === "ArrowDown") nr = Math.min(MAX_GRID_ROWS, nr + 1);
         else if (e.key === "ArrowLeft") nc = Math.max(0, nc - 1);
         else if (e.key === "ArrowRight" || e.key === "Tab") nc = Math.min(COLS - 1, nc + (e.shiftKey ? -1 : 1));
+        if (nr > this.getTotalRows() - 1) this.ensureRowCapacity(nr + 1);
+        this.scrollToRow(nr);
         this.selectCell(keyOf(Math.max(0, nc), nr));
       } else if (e.key === "F2") {
         e.preventDefault();
         this.startInlineEdit(sh.activeCell);
       } else if (e.key === "Backspace" || e.key === "Delete") {
         e.preventDefault();
-        this.setCellValue(sh.activeCell, "");
+        this.clearSelectedCells();
       } else if (!mod && e.key.length === 1) {
         this.startInlineEdit(sh.activeCell, e.key);
       }
@@ -554,6 +741,7 @@ class BloodcellsEngine {
       return;
     }
     if (cmd.startsWith("tab:")) {
+      this.closeContextMenu();
       const name = cmd.slice(4);
       const idx = this.sheets.findIndex((s) => s.name === name);
       if (idx >= 0) {
@@ -579,7 +767,11 @@ class BloodcellsEngine {
       const prop = cmd.slice(7);
       const sh = this.sheet;
       const cur = sh.styles.get(sh.activeCell) || {};
-      sh.styles.set(sh.activeCell, { ...cur, [prop]: !cur[prop] });
+      const nextVal = !cur[prop];
+      this.forEachSelectedCell(sh, (k) => {
+        const s = sh.styles.get(k) || {};
+        sh.styles.set(k, { ...s, [prop]: nextVal });
+      });
       this.render();
       this.syncToBlood();
       return;
@@ -681,21 +873,25 @@ class BloodcellsEngine {
         this.redo();
         break;
       case "clear-cell":
-        this.setCellValue(sh.activeCell, "");
+        this.clearSelectedCells();
         break;
       case "fmt-currency":
-        sh.formats.set(sh.activeCell, { type: "currency", decimals: 2 });
+        this.forEachSelectedCell(sh, (k) => sh.formats.set(k, { type: "currency", decimals: 2 }));
         this.render();
         this.syncToBlood();
         break;
       case "fmt-percent":
-        sh.formats.set(sh.activeCell, { type: "percent", decimals: 1, signed: true });
+        this.forEachSelectedCell(sh, (k) => sh.formats.set(k, { type: "percent", decimals: 1, signed: true }));
         this.render();
         this.syncToBlood();
         break;
       case "fmt-decimals": {
         const f = sh.formats.get(sh.activeCell) || { type: "number", decimals: 0 };
-        sh.formats.set(sh.activeCell, { ...f, decimals: f.decimals === 2 ? 0 : 2 });
+        const nextDec = f.decimals === 2 ? 0 : 2;
+        this.forEachSelectedCell(sh, (k) => {
+          const curF = sh.formats.get(k) || { type: "number", decimals: 0 };
+          sh.formats.set(k, { ...curF, decimals: nextDec });
+        });
         this.render();
         this.syncToBlood();
         break;
@@ -703,8 +899,11 @@ class BloodcellsEngine {
       case "align-left":
       case "align-center":
       case "align-right": {
-        const cur = sh.styles.get(sh.activeCell) || {};
-        sh.styles.set(sh.activeCell, { ...cur, align: act.slice(6) });
+        const align = act.slice(6);
+        this.forEachSelectedCell(sh, (k) => {
+          const cur = sh.styles.get(k) || {};
+          sh.styles.set(k, { ...cur, align });
+        });
         this.render();
         this.syncToBlood();
         break;
@@ -746,9 +945,10 @@ class BloodcellsEngine {
         this.syncToBlood();
         break;
       case "copy-tsv": {
-        const txt = this.getDisplayText(sh, sh.activeCell);
+        const bounds = this.getSelectionBounds(sh);
+        const txt = this.getSelectionTsv(sh);
         navigator.clipboard?.writeText(txt).catch(() => {});
-        this.showToast(`Copied ${sh.activeCell}`);
+        this.showToast(`Copied ${bounds.label}`);
         break;
       }
       case "copy-share": {
@@ -899,102 +1099,101 @@ class BloodcellsEngine {
   }
 
   recalc(sh) {
-    const t0 = performance.now();
-    sh.evalCache = new Map();
-    sh.errors = new Map();
-    const visiting = [];
-    const visitingSet = new Set();
-
-    const evalOne = (k) => {
-      if (sh.evalCache.has(k)) return sh.evalCache.get(k);
-      if (sh.errors.has(k)) return NaN;
-      const raw = this.getRawCell(sh, k);
-      if (raw === "" || raw === undefined || raw === null) {
-        sh.evalCache.set(k, "");
-        return "";
-      }
-      if (!isFormula(raw)) {
-        const num = this.parseNum(raw);
-        const val = num !== null ? num : raw;
-        sh.evalCache.set(k, val);
-        return val;
-      }
-      // Guard against Excel formulas
-      if (EXCEL_RE.test(raw) || raw.trim().startsWith("=")) {
-        sh.errors.set(k, { code: "#NO_EXCEL", type: "excel", message: `Typed ${raw.trim()}` });
-        return NaN;
-      }
-      if (visitingSet.has(k)) {
-        const start = visiting.indexOf(k);
-        const chain = [...visiting.slice(start), k].join(" -> ");
-        sh.errors.set(k, { code: "#CYCLE!", type: "cycle", chain });
-        return NaN;
-      }
-      visiting.push(k);
-      visitingSet.add(k);
-      let result = "";
-      try {
-        const cellFn = (ref) => {
-          const rk = String(ref).toUpperCase().trim();
-          const v = evalOne(rk);
-          if (sh.errors.has(rk)) throw new Error(`ERR:${rk}`);
-          return typeof v === "number" ? v : (this.parseNum(v) ?? v);
-        };
-        const rangeFn = (rng) => {
-          const parts = String(rng).split(":");
-          if (parts.length !== 2) return [];
-          const a = parseKey(parts[0]);
-          const b = parseKey(parts[1]);
-          if (!a || !b) return [];
-          const arr = [];
-          const r0 = Math.min(a.row, b.row);
-          const r1 = Math.max(a.row, b.row);
-          const c0 = Math.min(a.col, b.col);
-          const c1 = Math.max(a.col, b.col);
-          for (let r = r0; r <= r1; r++) {
-            for (let c = c0; c <= c1; c++) {
-              const rk = keyOf(c, r);
-              const v = evalOne(rk);
-              if (v !== "") arr.push(typeof v === "number" ? v : v);
-            }
-          }
-          return arr;
-        };
-        const sumFn = (arr) => arr.reduce((a, b) => a + (Number(b) || 0), 0);
-        const avgFn = (arr) => {
-          const nums = arr.filter((x) => typeof x === "number" && !Number.isNaN(x));
-          return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : 0;
-        };
-        const fn = new Function("cell", "range", "sum", "avg", `"use strict"; return (${raw});`);
-        result = fn(cellFn, rangeFn, sumFn, avgFn);
-      } catch (err) {
-        if (!sh.errors.has(k)) {
-          if (String(err.message || "").startsWith("ERR:")) {
-            const dep = String(err.message).slice(4);
-            const depErr = sh.errors.get(dep);
-            if (depErr?.type === "cycle") {
-              sh.errors.set(k, { code: "#CYCLE!", type: "cycle", chain: depErr.chain });
-            } else {
-              sh.errors.set(k, { code: "#REF!", type: "error", message: err.message });
-            }
-          } else {
-            sh.errors.set(k, { code: "#ERR!", type: "error", message: err.message });
-          }
-        }
-      } finally {
-        visiting.pop();
-        visitingSet.delete(k);
-      }
-      if (!sh.errors.has(k)) sh.evalCache.set(k, result);
-      return result;
-    };
-
-    for (const k of sh.cells.keys()) {
+    // Immediate non-formula pass so static numbers/strings display on frame 0 without flicker.
+    const nextCache = new Map();
+    let hasFormula = false;
+    for (const [k, raw] of sh.cells.entries()) {
       if (sh.totalRow > 0 && k === `I${sh.totalRow}`) continue;
-      evalOne(k);
+      if (isFormula(raw)) {
+        hasFormula = true;
+      } else {
+        const n = this.parseNum(raw);
+        nextCache.set(k, n !== null ? n : raw);
+      }
     }
-    const elapsed = performance.now() - t0;
-    sh.lastEvalMs = Math.max(0.01, elapsed);
+    if (!hasFormula) {
+      sh.evalCache = nextCache;
+      sh.errors = new Map();
+      sh.lastEvalMs = 0.01;
+      this.pendingRecalc = Promise.resolve();
+      return this.pendingRecalc;
+    }
+
+    // Off-main-thread opaque-origin sandboxed iframe + locked-down Web Worker with 350ms kill timeout.
+    if (!this.sandboxFrame) this.initWorker();
+    if (!this.sandboxFrame) {
+      sh.evalCache = nextCache;
+      sh.errors = new Map();
+      this.pendingRecalc = Promise.resolve();
+      return this.pendingRecalc;
+    }
+
+    const reqId = ++this.workerSeq;
+    const entries = Array.from(sh.cells.entries());
+    const activeAtSend = sh.activeCell;
+
+    const p = this.workerReadyPromise.then(() => {
+      if (reqId !== this.workerSeq || !this.sandboxFrame?.contentWindow) return;
+      return new Promise((resolve) => {
+        if (this.workerTimer) {
+          clearTimeout(this.workerTimer);
+          this.workerTimer = null;
+        }
+
+        this._pendingListeners.set(reqId, (data) => {
+          if (this.workerTimer) {
+            clearTimeout(this.workerTimer);
+            this.workerTimer = null;
+          }
+          if (reqId !== this.workerSeq) {
+            resolve();
+            return;
+          }
+          sh.evalCache = new Map(data.evalCache || []);
+          sh.errors = new Map(data.errors || []);
+          sh.lastEvalMs = typeof data.elapsedMs === "number" ? data.elapsedMs : 0.04;
+          if (sh === this.sheet) {
+            this.render();
+            this.syncToBlood();
+          }
+          resolve();
+        });
+
+        this.workerTimer = setTimeout(() => {
+          if (reqId !== this.workerSeq) {
+            resolve();
+            return;
+          }
+          this._pendingListeners.delete(reqId);
+          // Tear down and respawn the entire sandboxed iframe + worker on timeout/hang.
+          this.initWorker();
+          sh.evalCache = nextCache;
+          sh.errors = new Map();
+          const errKey = isFormula(sh.cells.get(activeAtSend))
+            ? activeAtSend
+            : Array.from(sh.cells.keys()).find((k) => isFormula(sh.cells.get(k))) || activeAtSend;
+          sh.errors.set(errKey, {
+            code: "#TIMEOUT!",
+            type: "timeout",
+            message: "Formula exceeded 350ms execution limit and sandbox was terminated.",
+          });
+          sh.lastEvalMs = 350;
+          if (sh === this.sheet) {
+            this.render();
+            this.syncToBlood();
+          }
+          resolve();
+        }, 350);
+
+        this.sandboxFrame.contentWindow.postMessage(
+          { __bcHost: 1, type: "eval", payload: { id: reqId, entries, totalRow: sh.totalRow } },
+          "*",
+        );
+      });
+    });
+
+    this.pendingRecalc = p;
+    return p;
   }
 
   evalCellValue(sh, k) {
@@ -1034,8 +1233,543 @@ class BloodcellsEngine {
     return String(val ?? "");
   }
 
+  getSelectionBounds(sh = this.sheet) {
+    const a = parseKey(sh.selection?.start || sh.activeCell) || { col: 0, row: 1 };
+    const b = parseKey(sh.selection?.end || sh.activeCell) || a;
+    const r0 = Math.min(a.row, b.row);
+    const r1 = Math.max(a.row, b.row);
+    const c0 = Math.min(a.col, b.col);
+    const c1 = Math.max(a.col, b.col);
+    const isRange = r0 !== r1 || c0 !== c1;
+    const label = isRange ? `${keyOf(c0, r0)}:${keyOf(c1, r1)}` : keyOf(a.col, a.row);
+    return { r0, r1, c0, c1, isRange, label };
+  }
+
+  forEachSelectedCell(sh, fn, maxCells = 50000) {
+    const { r0, r1, c0, c1 } = this.getSelectionBounds(sh);
+    let n = 0;
+    for (let r = r0; r <= r1; r++) {
+      for (let c = c0; c <= c1; c++) {
+        fn(keyOf(c, r), c, r);
+        if (++n >= maxCells) return;
+      }
+    }
+  }
+
+  getSelectionTsv(sh = this.sheet) {
+    const { r0, r1, c0, c1 } = this.getSelectionBounds(sh);
+    const lines = [];
+    const maxR = Math.min(r1, r0 + 5000);
+    for (let r = r0; r <= maxR; r++) {
+      const cols = [];
+      for (let c = c0; c <= c1; c++) {
+        cols.push(this.getDisplayText(sh, keyOf(c, r)));
+      }
+      lines.push(cols.join("\t"));
+    }
+    return lines.join("\n");
+  }
+
+  clearSelectedCells() {
+    const sh = this.sheet;
+    const bounds = this.getSelectionBounds(sh);
+    if (!bounds.isRange) {
+      this.setCellValue(sh.activeCell, "");
+      return;
+    }
+    this.pushUndo();
+    sh.showImportCard = false;
+    this.forEachSelectedCell(sh, (k) => sh.cells.delete(k));
+    this.recalc(sh);
+    this.render();
+    this.syncToBlood();
+  }
+
+  pasteText(txt) {
+    if (!txt) return;
+    if (txt.includes("\t") || txt.includes("\n")) {
+      const rows = parseDelimited(txt);
+      const start = parseKey(this.sheet.activeCell);
+      if (!start) return;
+      this.pushUndo();
+      this.sheet.showImportCard = false;
+      rows.forEach((cols, ri) => {
+        cols.forEach((val, ci) => {
+          if (ci < COLS) this.sheet.cells.set(keyOf(start.col + ci, start.row + ri), val);
+        });
+      });
+      this.sheet.rowCount = Math.max(this.sheet.rowCount, start.row + rows.length);
+      this.recalc(this.sheet);
+      this.render();
+      this.syncToBlood();
+      this.showToast(`Pasted ${rows.length} row(s)`);
+    } else {
+      this.setCellValue(this.sheet.activeCell, txt);
+    }
+  }
+
+  cutSelection() {
+    const sh = this.sheet;
+    const bounds = this.getSelectionBounds(sh);
+    const txt = this.getSelectionTsv(sh);
+    navigator.clipboard?.writeText(txt).catch(() => {});
+    this.clearSelectedCells();
+    this.showToast(`Cut ${bounds.label}`);
+  }
+
+  closeContextMenu() {
+    if (this.ctxMenuEl) {
+      this.ctxMenuEl.remove();
+      this.ctxMenuEl = null;
+    }
+  }
+
+  openContextMenu(cellKey, clientX, clientY) {
+    this.closeContextMenu();
+    const sh = this.sheet;
+    const p = parseKey(cellKey);
+    const curBounds = this.getSelectionBounds(sh);
+    const insideSel = p && curBounds.isRange && p.row >= curBounds.r0 && p.row <= curBounds.r1 && p.col >= curBounds.c0 && p.col <= curBounds.c1;
+    if (!insideSel && (sh.activeCell !== cellKey || sh.selection)) {
+      this.selectCell(cellKey);
+    }
+
+    const bounds = this.getSelectionBounds(sh);
+    const st = sh.styles.get(sh.activeCell) || {};
+    const sortDisabled = sh.virtualRows > 0;
+    const clearLabel = bounds.isRange ? `Clear ${bounds.label}` : "Clear cell";
+    const filterLabel = sh.filterActive ? "Remove filter" : "Create a filter";
+
+    const ICONS = {
+      cut: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88"/><path d="M14.47 14.48 20 20"/><path d="M8.12 8.12 12 12"/></svg>',
+      copy: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+      paste: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>',
+      trash: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>',
+      filter: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>',
+      sortAsc: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/><path d="M11 12h4"/><path d="M11 16h7"/><path d="M11 20h10"/></svg>',
+      sortDesc: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 16 4 4 4-4"/><path d="M7 20V4"/><path d="M11 4h10"/><path d="M11 8h7"/><path d="M11 12h4"/></svg>',
+      currency: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="2" x2="12" y2="22"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>',
+      percent: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="5" x2="5" y2="19"/><circle cx="6.5" cy="6.5" r="2.5"/><circle cx="17.5" cy="17.5" r="2.5"/></svg>',
+      bold: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h8a4 4 0 0 1 0 8H6z"/><path d="M6 12h9a4 4 0 0 1 0 8H6z"/></svg>',
+      italic: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="4" x2="10" y2="4"/><line x1="14" y1="20" x2="5" y2="20"/><line x1="15" y1="4" x2="9" y2="20"/></svg>',
+    };
+
+    const items = [
+      { id: "cut", icon: ICONS.cut, label: "Cut", kbd: "Ctrl+X", run: () => this.cutSelection() },
+      { id: "copy", icon: ICONS.copy, label: "Copy", kbd: "Ctrl+C", run: () => this.runAction("copy-tsv") },
+      {
+        id: "paste",
+        icon: ICONS.paste,
+        label: "Paste",
+        kbd: "Ctrl+V",
+        run: () => {
+          if (navigator.clipboard?.readText) {
+            navigator.clipboard.readText().then((t) => {
+              if (t) this.pasteText(t);
+              else this.showToast("Clipboard is empty");
+            }).catch(() => this.showToast("Use Ctrl+V to paste"));
+          } else {
+            this.showToast("Use Ctrl+V to paste");
+          }
+        },
+      },
+      { sep: true },
+      { id: "clear", icon: ICONS.trash, label: clearLabel, kbd: "Del", run: () => this.clearSelectedCells() },
+      { sep: true },
+      { id: "filter", icon: ICONS.filter, label: filterLabel, checked: sh.filterActive, run: () => this.runAction("toggle-filter") },
+      { id: "sort-asc", icon: ICONS.sortAsc, label: `Sort column ${idxToCol(parseKey(sh.activeCell)?.col ?? 0)} A → Z`, disabled: sortDisabled, run: () => this.runAction("sort-asc") },
+      { id: "sort-desc", icon: ICONS.sortDesc, label: `Sort column ${idxToCol(parseKey(sh.activeCell)?.col ?? 0)} Z → A`, disabled: sortDisabled, run: () => this.runAction("sort-desc") },
+      { sep: true },
+      { id: "fmt-currency", icon: ICONS.currency, label: "Format as currency", run: () => this.runAction("fmt-currency") },
+      { id: "fmt-percent", icon: ICONS.percent, label: "Format as percent", run: () => this.runAction("fmt-percent") },
+      {
+        id: "bold",
+        icon: ICONS.bold,
+        label: "Bold",
+        checked: !!st.bold,
+        run: () => {
+          const next = !st.bold;
+          this.forEachSelectedCell(sh, (k) => {
+            const cur = sh.styles.get(k) || {};
+            sh.styles.set(k, { ...cur, bold: next });
+          });
+          this.render();
+          this.syncToBlood();
+        },
+      },
+      {
+        id: "italic",
+        icon: ICONS.italic,
+        label: "Italic",
+        checked: !!st.italic,
+        run: () => {
+          const next = !st.italic;
+          this.forEachSelectedCell(sh, (k) => {
+            const cur = sh.styles.get(k) || {};
+            sh.styles.set(k, { ...cur, italic: next });
+          });
+          this.render();
+          this.syncToBlood();
+        },
+      },
+    ];
+
+    this.mountContextMenu(items, clientX, clientY);
+  }
+
+  mountContextMenu(items, clientX, clientY, opts = {}) {
+    const menu = document.createElement("div");
+    menu.className = `bc-ctx-menu${opts.className ? ` ${opts.className}` : ""}`;
+    menu.setAttribute("role", "menu");
+    menu.style.left = `${clientX}px`;
+    menu.style.top = `${clientY}px`;
+    menu.addEventListener("contextmenu", (ev) => ev.preventDefault());
+
+    for (const item of items) {
+      if (item.sep) {
+        const sep = document.createElement("div");
+        sep.className = "bc-ctx-sep";
+        menu.appendChild(sep);
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bc-ctx-item";
+      btn.setAttribute("role", "menuitem");
+      btn.dataset.ctxAction = item.id;
+      if (item.disabled) btn.disabled = true;
+      const icoHtml = item.icon ? `<span class="bc-ctx-ico">${item.icon}</span>` : "";
+      const tailHtml = item.checked ? '<span class="bc-ctx-check">✓</span>' : item.kbd ? `<span class="bc-ctx-kbd">${item.kbd}</span>` : "";
+      btn.innerHTML = `${icoHtml}<span class="bc-ctx-label">${item.label}</span>${tailHtml}`;
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (item.disabled) return;
+        this.closeContextMenu();
+        item.run();
+      });
+      menu.appendChild(btn);
+    }
+
+    document.body.appendChild(menu);
+    const mr = menu.getBoundingClientRect();
+    const pad = 8;
+    const rawX = opts.aboveRect ? opts.aboveRect.left : clientX;
+    const rawY = opts.aboveRect ? opts.aboveRect.top - mr.height - 6 : clientY;
+    const x = Math.min(Math.max(pad, rawX), Math.max(pad, window.innerWidth - mr.width - pad));
+    const y = Math.min(Math.max(pad, rawY), Math.max(pad, window.innerHeight - mr.height - pad));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+    this.ctxMenuEl = menu;
+  }
+
+  openSheetContextMenu(idx, tabEl, clientX, clientY) {
+    this.closeContextMenu();
+    this.closeTabRename();
+    const sh = this.sheets[idx];
+    if (!sh) return;
+    const rect = tabEl.getBoundingClientRect();
+    const items = [
+      { id: "sheet-delete", label: "Delete", disabled: this.sheets.length <= 1, run: () => this.deleteSheet(idx) },
+      { id: "sheet-duplicate", label: "Duplicate", run: () => this.duplicateSheet(idx) },
+      { id: "sheet-rename", label: "Rename", run: () => this.startTabRename(idx, tabEl) },
+      { sep: true },
+      { id: "sheet-move-right", label: "Move right", disabled: idx >= this.sheets.length - 1, run: () => this.moveSheet(idx, 1) },
+      { id: "sheet-move-left", label: "Move left", disabled: idx <= 0, run: () => this.moveSheet(idx, -1) },
+    ];
+    this.mountContextMenu(items, clientX, clientY, { className: "is-sheet", aboveRect: rect });
+  }
+
+  closeTabRename() {
+    if (this.tabRenameEl) {
+      this.tabRenameEl.remove();
+      this.tabRenameEl = null;
+    }
+  }
+
+  startTabRename(idx, tabEl) {
+    this.closeTabRename();
+    const sh = this.sheets[idx];
+    if (!sh || !tabEl) return;
+    const rect = tabEl.getBoundingClientRect();
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.className = "bc-tab-rename-input";
+    inp.value = sh.name;
+    inp.style.left = `${Math.max(4, rect.left)}px`;
+    inp.style.top = `${Math.max(4, rect.top + 2)}px`;
+    inp.style.width = `${Math.max(96, rect.width + 16)}px`;
+    inp.style.height = `${Math.max(24, rect.height - 4)}px`;
+
+    let done = false;
+    const finish = (commit) => {
+      if (done) return;
+      done = true;
+      const raw = inp.value.trim();
+      this.closeTabRename();
+      if (!commit || raw === sh.name) return;
+      if (!raw) {
+        this.showToast("Sheet name cannot be empty");
+        return;
+      }
+      if (raw.includes(",") || raw.includes("\x1f")) {
+        this.showToast("Sheet name cannot contain commas");
+        return;
+      }
+      if (this.sheets.some((s, i) => i !== idx && s.name === raw)) {
+        this.showToast(`Sheet "${raw}" already exists`);
+        return;
+      }
+      const old = sh.name;
+      sh.name = raw;
+      this.render();
+      this.syncToBlood();
+      this.showToast(`Renamed ${old} to ${raw}`);
+    };
+
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        finish(true);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        finish(false);
+      }
+    });
+    inp.addEventListener("blur", () => finish(true));
+
+    document.body.appendChild(inp);
+    this.tabRenameEl = inp;
+    inp.focus();
+    inp.select();
+  }
+
+  duplicateSheet(idx) {
+    const src = this.sheets[idx];
+    if (!src) return;
+    const base = `Copy of ${src.name}`;
+    let name = base;
+    let n = 2;
+    while (this.sheets.some((s) => s.name === name)) {
+      name = `${base} ${n++}`;
+    }
+    const clone = {
+      ...src,
+      name,
+      cells: new Map(src.cells),
+      formats: new Map(Array.from(src.formats.entries()).map(([k, v]) => [k, { ...v }])),
+      styles: new Map(Array.from(src.styles.entries()).map(([k, v]) => [k, { ...v }])),
+      widths: [...src.widths],
+      fillPreview: src.fillPreview ? { ...src.fillPreview } : null,
+      revertedBackup: src.revertedBackup ? new Map(src.revertedBackup) : null,
+      selection: null,
+      evalCache: new Map(src.evalCache),
+      errors: new Map(Array.from(src.errors.entries()).map(([k, v]) => [k, { ...v }])),
+    };
+    const insertAt = idx + 1;
+    this.sheets.splice(insertAt, 0, clone);
+    for (const st of [this.undoStack, this.redoStack]) {
+      for (const snap of st) {
+        if (snap.sheetIdx >= insertAt) snap.sheetIdx++;
+      }
+    }
+    this.activeSheetIdx = insertAt;
+    this.editingCell = null;
+    this.recalc(clone);
+    this.render();
+    this.syncToBlood();
+    this.showToast(`Duplicated ${src.name}`);
+  }
+
+  deleteSheet(idx) {
+    if (this.sheets.length <= 1) return;
+    const removed = this.sheets[idx];
+    if (!removed) return;
+    this.sheets.splice(idx, 1);
+    const remap = (stack) => {
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].sheetIdx === idx) stack.splice(i, 1);
+        else if (stack[i].sheetIdx > idx) stack[i].sheetIdx--;
+      }
+    };
+    remap(this.undoStack);
+    remap(this.redoStack);
+    if (this.activeSheetIdx >= this.sheets.length) this.activeSheetIdx = this.sheets.length - 1;
+    else if (this.activeSheetIdx > idx) this.activeSheetIdx--;
+    this.editingCell = null;
+    this.recalc(this.sheet);
+    this.render();
+    this.syncToBlood();
+    this.showToast(`Deleted ${removed.name}`);
+  }
+
+  moveSheet(idx, delta) {
+    const target = idx + delta;
+    if (target < 0 || target >= this.sheets.length) return;
+    const [moved] = this.sheets.splice(idx, 1);
+    this.sheets.splice(target, 0, moved);
+    const remapIdx = (cur) => {
+      if (cur === idx) return target;
+      if (delta > 0 && cur > idx && cur <= target) return cur - 1;
+      if (delta < 0 && cur >= target && cur < idx) return cur + 1;
+      return cur;
+    };
+    this.activeSheetIdx = remapIdx(this.activeSheetIdx);
+    for (const st of [this.undoStack, this.redoStack]) {
+      for (const snap of st) snap.sheetIdx = remapIdx(snap.sheetIdx);
+    }
+    this.syncToBlood();
+  }
+
+  cellKeyFromPointer(e) {
+    if (!this.scrollEl) return null;
+    const sh = this.sheet;
+    const rect = this.scrollEl.getBoundingClientRect();
+    const zoom = sh.zoom || 1;
+    const widths = sh.widths.slice(0, 9);
+    const x = (e.clientX - rect.left + this.scrollEl.scrollLeft) / zoom;
+    const y = (e.clientY - rect.top + this.scrollEl.scrollTop) / zoom - COL_HDR_H;
+    const row = Math.max(1, Math.min(this.getTotalRows(), Math.floor(y / ROW_H) + 1));
+    let accX = ROW_HDR_W;
+    let col = widths.length - 1;
+    if (x <= ROW_HDR_W) {
+      col = 0;
+    } else {
+      for (let c = 0; c < widths.length; c++) {
+        if (x < accX + widths[c]) {
+          col = c;
+          break;
+        }
+        accX += widths[c];
+      }
+    }
+    return keyOf(col, row);
+  }
+
+  onSelectStart(k, e) {
+    const sh = this.sheet;
+    if (document.activeElement && this.isTextInputFocused()) {
+      document.activeElement.blur();
+    }
+    const wasEditing = this.editingCell !== null;
+    this.editingCell = null;
+    if (e.shiftKey) {
+      sh.selection = k === sh.activeCell ? null : { start: sh.activeCell, end: k };
+      this.dragSelect = { startKey: sh.activeCell, lastKey: k };
+    } else {
+      const unchanged = !wasEditing && sh.activeCell === k && !sh.selection;
+      sh.activeCell = k;
+      sh.selection = null;
+      this.dragSelect = { startKey: k, lastKey: k };
+      if (unchanged) return;
+    }
+    this.render();
+    this.syncToBlood();
+  }
+
+  startAutoScroll() {
+    if (this.autoScrollTimer) return;
+    this.autoScrollTimer = setInterval(() => {
+      if (!this.dragFill && !this.dragSelect) {
+        this.stopAutoScroll();
+        return;
+      }
+      if (!this.scrollEl) return;
+      const rect = this.scrollEl.getBoundingClientRect();
+      const { clientY } = this.lastPointer;
+      const edge = 28;
+      if (clientY > rect.bottom - edge) {
+        const step = Math.min(48, Math.max(16, Math.round((clientY - (rect.bottom - edge)) * 0.6 + 16)));
+        const targetRow = Math.min(MAX_GRID_ROWS, Math.floor((this.scrollEl.scrollTop + this.scrollEl.clientHeight + step - COL_HDR_H) / ROW_H) + 2);
+        this.ensureRowCapacity(targetRow);
+        this.scrollEl.scrollTop += step;
+        if (this.dragFill) this.updateFillFromPointer(this.lastPointer);
+        if (this.dragSelect) this.updateSelectFromPointer(this.lastPointer);
+      } else if (clientY < rect.top + COL_HDR_H + edge && this.scrollEl.scrollTop > 0) {
+        const step = Math.min(48, Math.max(16, Math.round((rect.top + COL_HDR_H + edge - clientY) * 0.6 + 16)));
+        this.scrollEl.scrollTop = Math.max(0, this.scrollEl.scrollTop - step);
+        if (this.dragFill) this.updateFillFromPointer(this.lastPointer);
+        if (this.dragSelect) this.updateSelectFromPointer(this.lastPointer);
+      }
+    }, 45);
+  }
+
+  stopAutoScroll() {
+    if (this.autoScrollTimer) {
+      clearInterval(this.autoScrollTimer);
+      this.autoScrollTimer = null;
+    }
+  }
+
+  ensureRowCapacity(minRow) {
+    const sh = this.sheet;
+    const clamped = Math.min(MAX_GRID_ROWS, Math.max(1, minRow));
+    let changed = false;
+    if (sh.virtualRows > 0) {
+      if (clamped > sh.virtualRows) {
+        sh.virtualRows = clamped;
+        sh.rowCount = clamped;
+        changed = true;
+      }
+    } else if (clamped > sh.rowCount) {
+      sh.rowCount = clamped;
+      changed = true;
+    }
+    if (changed && this.spacerEl) {
+      this.spacerEl.style.height = `${COL_HDR_H + this.getTotalRows() * ROW_H}px`;
+    }
+  }
+
+  scrollToRow(row) {
+    if (!this.scrollEl) return;
+    const rowTop = (row - 1) * ROW_H;
+    const rowBot = row * ROW_H + COL_HDR_H;
+    const viewH = this.scrollEl.clientHeight || 600;
+    if (rowBot > this.scrollEl.scrollTop + viewH) {
+      this.scrollEl.scrollTop = rowBot - viewH;
+      this.lastScrollTop = this.scrollEl.scrollTop;
+    } else if (rowTop < this.scrollEl.scrollTop) {
+      this.scrollEl.scrollTop = rowTop;
+      this.lastScrollTop = this.scrollEl.scrollTop;
+    }
+  }
+
+  updateSelectFromPointer(e) {
+    if (!this.dragSelect || !this.scrollEl) return;
+    const rect = this.scrollEl.getBoundingClientRect();
+    if (e.clientY > rect.bottom - 28) {
+      const y = e.clientY - rect.top + this.scrollEl.scrollTop - COL_HDR_H;
+      const desired = Math.min(MAX_GRID_ROWS, Math.floor(y / ROW_H) + 2);
+      this.ensureRowCapacity(desired);
+    }
+    const k = this.cellKeyFromPointer(e);
+    if (!k || k === this.dragSelect.lastKey) return;
+    this.dragSelect.lastKey = k;
+    const sh = this.sheet;
+    sh.selection = k === this.dragSelect.startKey ? null : { start: this.dragSelect.startKey, end: k };
+    this.renderGridRowsOnly();
+    this.syncToBlood();
+  }
+
+  onSelectMove(e) {
+    if (!this.dragSelect || !this.scrollEl) return;
+    this.lastPointer = { clientX: e.clientX, clientY: e.clientY };
+    const rect = this.scrollEl.getBoundingClientRect();
+    if (e.clientY > rect.bottom - 28 || e.clientY < rect.top + COL_HDR_H + 28) {
+      this.startAutoScroll();
+    }
+    this.updateSelectFromPointer(e);
+  }
+
+  onSelectEnd() {
+    if (!this.dragSelect) return;
+    this.dragSelect = null;
+    if (!this.dragFill) this.stopAutoScroll();
+    this.syncToBlood();
+  }
+
   selectCell(k) {
     this.sheet.activeCell = k;
+    this.sheet.selection = null;
     this.editingCell = null;
     this.render();
     this.syncToBlood();
@@ -1044,6 +1778,7 @@ class BloodcellsEngine {
   startInlineEdit(k, seedChar) {
     this.editingCell = k;
     this.sheet.activeCell = k;
+    this.sheet.selection = null;
     this.render();
     const inp = this.contentEl?.querySelector(".bc-cell-editor");
     if (inp) {
@@ -1129,14 +1864,19 @@ class BloodcellsEngine {
     e.stopPropagation();
     const pos = parseKey(this.sheet.activeCell);
     if (!pos) return;
+    this.lastPointer = { clientX: e.clientX, clientY: e.clientY };
     this.dragFill = { col: pos.col, startRow: pos.row, endRow: pos.row };
   }
 
-  onFillMove(e) {
+  updateFillFromPointer(e) {
     if (!this.dragFill || !this.scrollEl) return;
     const rect = this.scrollEl.getBoundingClientRect();
     const y = e.clientY - rect.top + this.scrollEl.scrollTop - COL_HDR_H;
-    const row = Math.max(this.dragFill.startRow, Math.min(this.getTotalRows(), Math.floor(y / ROW_H) + 1));
+    const rawRow = Math.floor(y / ROW_H) + 1;
+    const row = Math.max(this.dragFill.startRow, Math.min(MAX_GRID_ROWS, rawRow));
+    if (row >= this.getTotalRows() - 1) {
+      this.ensureRowCapacity(row + 4);
+    }
     if (row !== this.dragFill.endRow) {
       this.dragFill.endRow = row;
       this.sheet.fillPreview = { col: this.dragFill.col, startRow: this.dragFill.startRow, endRow: row };
@@ -1144,16 +1884,28 @@ class BloodcellsEngine {
     }
   }
 
+  onFillMove(e) {
+    if (!this.dragFill || !this.scrollEl) return;
+    this.lastPointer = { clientX: e.clientX, clientY: e.clientY };
+    const rect = this.scrollEl.getBoundingClientRect();
+    if (e.clientY > rect.bottom - 28 || e.clientY < rect.top + COL_HDR_H + 28) {
+      this.startAutoScroll();
+    }
+    this.updateFillFromPointer(e);
+  }
+
   onFillEnd() {
     if (!this.dragFill) return;
     const { col, startRow, endRow } = this.dragFill;
     this.dragFill = null;
+    if (!this.dragSelect) this.stopAutoScroll();
     if (endRow > startRow) {
       const sh = this.sheet;
       const srcKey = keyOf(col, startRow);
       const srcRaw = this.getRawCell(sh, srcKey);
       const srcFmt = sh.formats.get(srcKey);
       this.pushUndo();
+      this.ensureRowCapacity(endRow + 2);
       for (let r = startRow + 1; r <= endRow; r++) {
         const dstKey = keyOf(col, r);
         const val = isFormula(srcRaw) ? shiftFormulaRows(srcRaw, r - startRow) : srcRaw;
@@ -1206,6 +1958,36 @@ class BloodcellsEngine {
     }
 
     const { deps } = this.getActiveRefs();
+    const bounds = this.getSelectionBounds(sh);
+    if (bounds.isRange) {
+      let rSum = 0;
+      let rCount = 0;
+      let totalCells = 0;
+      const cap = 5000;
+      for (let r = bounds.r0; r <= bounds.r1 && totalCells < cap; r++) {
+        for (let c = bounds.c0; c <= bounds.c1 && totalCells < cap; c++) {
+          totalCells++;
+          const v = this.evalCellValue(sh, keyOf(c, r));
+          if (typeof v === "number" && Number.isFinite(v)) {
+            rSum += v;
+            rCount++;
+          }
+        }
+      }
+      const isCurrencyCol = sh.name === "Q4_Metrics" && bounds.c0 >= 2 && bounds.c1 <= 4;
+      const fmtVal = (n) => isCurrencyCol ? fmtCurrency(n) : n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+      const status = rCount
+        ? `sum ${fmtVal(rSum)}   avg ${fmtVal(rSum / rCount)}   count ${rCount}`
+        : `selected ${bounds.label}   ${totalCells} cells`;
+      return {
+        rowLabel,
+        meta: `${bounds.r1 - bounds.r0 + 1}R × ${bounds.c1 - bounds.c0 + 1}C selected  |  ${sh.lastEvalMs.toFixed(2)} ms`,
+        status,
+        isErr: false,
+        metaErr: false,
+      };
+    }
+
     const meta = deps.length
       ? `deps: ${deps.slice(0, 4).join(", ")}${deps.length > 4 ? ` (+${deps.length - 4})` : ""}  |  ${sh.lastEvalMs.toFixed(2)} ms`
       : `0 deps  |  ${sh.lastEvalMs.toFixed(2)} ms`;
@@ -1288,6 +2070,7 @@ class BloodcellsEngine {
     this.visibleRowsCount = visCount;
 
     const actPos = parseKey(sh.activeCell);
+    const selBounds = this.getSelectionBounds(sh);
     const { map: refMap } = this.getActiveRefs();
     const frag = document.createDocumentFragment();
 
@@ -1301,7 +2084,8 @@ class BloodcellsEngine {
 
     for (let c = 0; c < widths.length; c++) {
       const ch = document.createElement("div");
-      ch.className = `bc-col-hdr${actPos?.col === c ? " is-active" : ""}`;
+      const colActive = selBounds.isRange ? (c >= selBounds.c0 && c <= selBounds.c1) : actPos?.col === c;
+      ch.className = `bc-col-hdr${colActive ? " is-active" : ""}`;
       ch.style.width = `${widths[c]}px`;
       ch.textContent = COL_LETTERS[c];
       hdrRow.appendChild(ch);
@@ -1322,7 +2106,8 @@ class BloodcellsEngine {
       rowEl.style.width = `${totalW}px`;
 
       const rh = document.createElement("div");
-      rh.className = `bc-row-hdr${actPos?.row === r ? " is-active" : ""}`;
+      const rowActive = selBounds.isRange ? (r >= selBounds.r0 && r <= selBounds.r1) : actPos?.row === r;
+      rh.className = `bc-row-hdr${rowActive ? " is-active" : ""}`;
       rh.textContent = String(r);
       rowEl.appendChild(rh);
 
@@ -1332,7 +2117,8 @@ class BloodcellsEngine {
         const st = sh.styles.get(k) || {};
         const err = sh.errors.get(k);
         const isAct = sh.activeCell === k;
-        const refCol = !sh.showImportCard && !err ? refMap.get(k) : null;
+        const inRange = selBounds.isRange && r >= selBounds.r0 && r <= selBounds.r1 && c >= selBounds.c0 && c <= selBounds.c1;
+        const refCol = !sh.showImportCard && !err && !inRange ? refMap.get(k) : null;
         const inFill =
           sh.fillPreview &&
           c === sh.fillPreview.col &&
@@ -1347,7 +2133,8 @@ class BloodcellsEngine {
         if (st.italic) cls += " is-italic";
         if (st.muted) cls += " is-muted";
         if (st.align) cls += ` align-${st.align}`;
-        if (isAct) cls += " is-active";
+        if (inRange && !isAct) cls += " is-selected";
+        if (isAct) cls += inRange ? " is-active in-range" : " is-active";
         if (err?.type === "cycle") cls += " is-cycle-err";
         else if (err?.type === "excel") cls += " is-excel-err";
         else if (err) cls += " is-cycle-err";
@@ -1364,6 +2151,14 @@ class BloodcellsEngine {
         if (refCol) {
           cellEl.style.background = refCol.bg;
           cellEl.style.boxShadow = `inset 0 0 0 1.5px ${refCol.border}`;
+        } else if (inRange && !err) {
+          const shadows = [];
+          if (r === selBounds.r0) shadows.push("inset 0 1.5px 0 var(--bc-ink)");
+          if (r === selBounds.r1) shadows.push("inset 0 -1.5px 0 var(--bc-ink)");
+          if (c === selBounds.c0) shadows.push("inset 1.5px 0 0 var(--bc-ink)");
+          if (c === selBounds.c1) shadows.push("inset -1.5px 0 0 var(--bc-ink)");
+          if (isAct) shadows.push("inset 0 0 0 1.8px var(--bc-ink)");
+          if (shadows.length) cellEl.style.boxShadow = shadows.join(", ");
         }
 
         if (this.editingCell === k) {
@@ -1376,7 +2171,10 @@ class BloodcellsEngine {
               ev.preventDefault();
               this.editingCell = null;
               this.setCellValue(k, inp.value);
-              if (r < totalRows) this.selectCell(keyOf(c, r + 1));
+              const nextRow = Math.min(MAX_GRID_ROWS, r + 1);
+              this.ensureRowCapacity(nextRow + 1);
+              this.scrollToRow(nextRow);
+              this.selectCell(keyOf(c, nextRow));
             } else if (ev.key === "Escape") {
               ev.preventDefault();
               this.editingCell = null;
@@ -1392,7 +2190,10 @@ class BloodcellsEngine {
           });
           cellEl.appendChild(inp);
         } else {
-          cellEl.textContent = txt;
+          const span = document.createElement("span");
+          span.className = "bc-cell-text";
+          span.textContent = txt;
+          cellEl.appendChild(span);
         }
 
         // Fill Handle knob on active cell (or last row of fill preview)
@@ -1404,11 +2205,10 @@ class BloodcellsEngine {
         }
 
         cellEl.addEventListener("mousedown", (ev) => {
+          if (ev.button !== 0) return;
           if (ev.target.classList.contains("bc-fill-knob") || ev.target.classList.contains("bc-cell-editor")) return;
-          if (sh.activeCell !== k) this.selectCell(k);
-        });
-        cellEl.addEventListener("dblclick", () => {
-          this.startInlineEdit(k);
+          ev.preventDefault();
+          this.onSelectStart(k, ev);
         });
 
         rowEl.appendChild(cellEl);
@@ -1565,7 +2365,7 @@ class BloodcellsEngine {
     const fields = [
       this.docName,
       m.rowLabel,
-      sh.activeCell,
+      this.getSelectionBounds(sh).label,
       raw,
       m.meta,
       m.metaErr ? "1" : "0",
