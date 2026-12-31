@@ -1,5 +1,10 @@
 # Bloodcells
 
+> Oh, this is a shitty Google Sheets clone, yes.
+> I won't use it, yes.
+> I just wanted to push [blood-web](https://github.com/anomalyco/blood-web) to its limits,
+> and I did find [some issues](./BLOOD_NOTES.md), so yes, it does what it's supposed to do.
+
 A spreadsheet with JavaScript formulas, a canvas grid and end-to-end encrypted live rooms. **Live at https://bloodcells.ericc.ch**
 
 The calculation engine, the CSV and sort code, the encryption framing and everything around the grid are written in [Blood](https://github.com/anomalyco/blood) `v0.0.28` with `blood-web` v4 (`ed3ea2a`), compiled to one WebAssembly file of 429 KB. The grid itself, the input handling and the sandbox for formulas are JavaScript. There is no React.
@@ -13,13 +18,14 @@ nix develop          # Blood 0.0.28, wasm-ld, bun, Node and Chromium
 bun install
 bun run build        # Blood to src/bloodcells.wasm, then the page to dist/
 bun run start        # http://127.0.0.1:3000
-bun run test         # 29 tests in a real browser, with a server of their own
+bun run test         # 30 tests in a real browser, with a server of their own
 ```
 
 Without Nix you need Blood 0.0.28, `clang` 16 or newer, `wasm-ld`, bun and Node 24.
 
 - `bun run dev` serves the page from source through Vite. It needs `bun run build:blood` first, and again after changes to `bloodcells/`.
 - `bun run bench:calc` and `bun run bench:render` measure the calculation engine and the grid.
+- `bun run preview` takes the picture for links to the site, `public/preview.png`, from the built app.
 - `bun run plan`, `deploy` and `destroy` manage the public site. See [docs/deployment.md](./docs/deployment.md).
 
 ## Architecture
@@ -121,5 +127,6 @@ The 28 tests in `e2e/bloodcells.e2e.mjs` drive the built app in Chromium. There 
 27. **The canvas follows the window size**
 28. **Formulas that read text cells**, and pasting blank cells and quoted text
 29. **The server disconnects whoever stops reading**, so that they cannot fill its memory, and nobody else in the room
+30. **The About sheet**, which opens from the name in the corner or the Help menu
 
 See [`BLOOD_NOTES.md`](./BLOOD_NOTES.md) for what Blood and blood-web lack, with links to the issues, and [`docs/blood-limits.md`](./docs/blood-limits.md) for how far Blood itself can go.

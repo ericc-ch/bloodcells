@@ -1868,6 +1868,35 @@ async function main() {
       }
     });
 
+    await runCase("30. The About sheet is honest, and reaches the others", async () => {
+      const room = await openRoom(browser, BASE_URL, 2);
+      try {
+        const [a, b] = room.pages;
+        await a.click(".bc-brand__name");
+        for (const page of [a, b]) {
+          await page.click('.bc-tab:has-text("About")');
+          await waitCellText(page, "A1", "Oh, this is a shitty Google Sheets clone");
+          await waitCellText(page, "B5", "yes");
+          assert.equal((await cellRect(page, "A1")).w, 300);
+        }
+        await a.evaluate(() => {
+          const eng = window.__bloodcells;
+          eng.editCells(eng.sheet, { cells: [["B4", "no"]] });
+        });
+        await waitCellText(a, "B5", "no");
+        await waitCellText(b, "B5", "no");
+
+        await a.click('.bc-tab:has-text("Cohorts")');
+        await a.click('.bc-menu-btn:has-text("Help")');
+        await a.click('.bc-menu-item:has-text("Is this a Google Sheets clone?")');
+        await waitCellText(a, "B4", "no");
+        assert.equal(await a.locator('.bc-tab:has-text("About")').count(), 1);
+        assert.deepEqual(room.errors, []);
+      } finally {
+        await room.close();
+      }
+    });
+
     await runCase("29. The relay disconnects whoever stops reading, and nobody else", async () => {
       const cap = crypto.randomBytes(32).toString("hex");
       const roomId = crypto

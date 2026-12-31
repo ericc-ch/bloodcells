@@ -820,6 +820,8 @@ priv fn draw_menu_btn(name: str, open: str, mut v: web.View<Msg>) {
                     menu_item("Formula: cell(\"B2\") * cell(\"C2\")", "", "noop", mut v)
                     menu_item("Range: range(\"E2:E11\").reduce(...)", "", "noop", mut v)
                     menu_item("Show shortcuts & guide", "", "open-help", mut v)
+                    v.leaf("div", class: "bc-menu-sep")
+                    menu_item("Is this a Google Sheets clone?", "", "open-about", mut v)
                 }
             }
         }
@@ -830,7 +832,11 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
     v.header(class: "bc-header") { v =>
         v.div(class: "bc-header__left") { v =>
             v.div(class: "bc-brand") { v =>
-                v.span(class: "bc-brand__name") { v => v.text("Bloodcells") }
+                v.el("button", class: "bc-brand__name") { v =>
+                    v.attr("type", "button")
+                    v.on_click(.Action("open-about"))
+                    v.text("Bloodcells")
+                }
                 v.span(class: "bc-brand__slash") { v => v.text("/") }
                 v.span(class: "bc-brand__doc") { v => v.text(s.doc_name) }
             }

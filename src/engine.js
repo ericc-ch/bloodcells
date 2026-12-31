@@ -306,6 +306,29 @@ function createEmptySheet(name = "Raw_Import") {
   };
 }
 
+/** What this project is, honestly. Finding issues was the goal, so the last line depends on the one above it. */
+function createAboutSheet() {
+  const lines = [
+    ["Oh, this is a shitty Google Sheets clone", "yes"],
+    ["I won't use it", "yes"],
+    ["I just wanted to push blood-web to its limits", "yes"],
+    ["I did find some issues", "yes"],
+    ["So it does what it's supposed to do", 'cell("B4") === "yes" ? "yes" : "no"'],
+  ];
+  const sh = {
+    ...createEmptySheet("About"),
+    widths: [300, ...DEFAULT_WIDTHS.slice(1)],
+    activeCell: "B5",
+    showImportCard: false,
+  };
+  lines.forEach(([text, answer], i) => {
+    sh.cells.set(keyOf(0, i + 1), text);
+    sh.cells.set(keyOf(1, i + 1), answer);
+  });
+  for (const k of ["A5", "B5"]) sh.styles.set(k, { bold: true });
+  return sh;
+}
+
 /** The workbook everybody starts with. Its ids are fixed, because it is the same for everybody. */
 function createTemplateSheets() {
   const sheets = [createQ4Sheet(), createCohortsSheet(), createEmptySheet("Raw_Import")];
@@ -328,6 +351,7 @@ function sheetToJson(sh) {
     totalRow: sh.totalRow,
     activeCell: sh.activeCell,
     showImportCard: sh.showImportCard,
+    widths: sh.widths,
     cells: Array.from(sh.cells),
     formats: Array.from(sh.formats),
     styles: Array.from(sh.styles),
@@ -2071,6 +2095,17 @@ class BloodcellsEngine {
       case "leave-room": {
         this.collab.leaveRoom();
         this.showToast("Left live room");
+        break;
+      }
+      case "open-about": {
+        const idx = this.sheets.findIndex((s) => s.name === "About");
+        if (idx < 0) {
+          this.insertSheet(createAboutSheet(), this.sheets.length);
+          break;
+        }
+        this.activeSheetIdx = idx;
+        this.render();
+        this.syncToBlood();
         break;
       }
       case "open-help":

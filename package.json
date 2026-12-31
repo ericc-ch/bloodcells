@@ -14,6 +14,7 @@
     "test:live": "E2E_URL=https://bloodcells.ericc.ch/ E2E_ONLY='^(01|02|04|21|22|26)' node e2e/bloodcells.e2e.mjs",
     "bench:calc": "node benchmarks/calc-bench.mjs",
     "bench:render": "node benchmarks/render-bench.mjs",
+    "preview": "node scripts/preview.mjs",
     "plan": "alchemy plan --stage prod",
     "deploy": "alchemy deploy --stage prod && bun run test:live",
     "destroy": "alchemy destroy --stage prod"
