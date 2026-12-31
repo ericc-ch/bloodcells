@@ -1,13 +1,31 @@
 # Bloodcells
 
-A sparse, multiplayer-capable spreadsheet with JavaScript formulas, built with **zero React** using **Blood (`v0.0.28`)** + **`blood-web` v4 (`ed3ea2a`)** compiled to a single zero-import WebAssembly module (`public/bloodcells.wasm`, `418 KB`), paired with a Google Sheets-style HTML5 `<canvas>` grid (plus Blood `BWC2` Canvas2D and keyed DOM modes), screen-reader accessibility (`blood-web` ARIA + `<canvas>` live announcer), a sync-ready `BCS1` operation log, end-to-end encrypted WebSocket multiplayer + `#s=bcz1_` URL snapshots (`bc_sync`), and an opaque-origin sandboxed JS formula worker.
+A spreadsheet with JavaScript formulas, a canvas grid and end-to-end encrypted live rooms. **Live at https://bloodcells.ericc.ch**
 
-Works completely offline locally, or pairs with the included blind E2EE WebSocket relay (`server.ts`, ready to deploy to Fly.io via Alchemy) where encryption keys stay in the URL `#hash` and never leave the browser.
+The calculation engine, the CSV and sort code, the encryption framing and everything around the grid are written in [Blood](https://github.com/anomalyco/blood) `v0.0.28` with `blood-web` v4 (`ed3ea2a`), compiled to one WebAssembly file of 429 KB. The grid itself, the input handling and the sandbox for formulas are JavaScript. There is no React.
+
+It works without a server. The included server (`server.ts`) only passes encrypted messages between the people in a room; the key stays in the part of the address after `#`, which browsers do not send.
+
+## Run it
+
+```sh
+nix develop          # Blood 0.0.28, wasm-ld, bun, Node and Chromium
+bun install
+bun run build        # Blood to src/bloodcells.wasm, then the page to dist/
+bun run start        # http://127.0.0.1:3000
+bun run test         # 28 tests in a real browser, with a server of their own
+```
+
+Without Nix you need Blood 0.0.28, `clang` 16 or newer, `wasm-ld`, bun and Node 24.
+
+- `bun run dev` serves the page from source through Vite. It needs `bun run build:blood` first, and again after changes to `bloodcells/`.
+- `bun run bench:calc` and `bun run bench:render` measure the calculation engine and the grid.
+- `bun run plan`, `deploy` and `destroy` manage the public site. See [docs/deployment.md](./docs/deployment.md).
 
 ## Architecture
 
-- **Unified Blood `0.0.28` WASM module (`bloodcells/bloodcells.blood` + `calc.blood` + `sync.blood` → `public/bloodcells.wasm`):**
-  - Single zero-import `wasm32-unknown-unknown` binary (`418 KB` uncompressed, `--opt z --lto full`, using `web.host.dispatch_prod` + `blood-boot-prod.min.js`) exporting `bw_call` (UI, menus, overlays, ARIA/live regions, `Subs.shortcut`, and `BWC2` binary canvas renderer), `bc_calc` (native calculation, CSV, and sort engine), and `bc_sync` (SHA-256 room capability auth, `BCER`/`BCR2` framing, `BCZ1` raw DEFLATE, and `#s=bcz1_` snapshots).
+- **Unified Blood `0.0.28` WASM module (`bloodcells/bloodcells.blood` + `calc.blood` + `sync.blood` → `src/bloodcells.wasm`):**
+  - Single zero-import `wasm32-unknown-unknown` binary (`429 KB` uncompressed, `--opt z --lto full`, using `web.host.dispatch_prod` + `blood-boot-prod.min.js`) exporting `bw_call` (UI, menus, overlays, ARIA/live regions, `Subs.shortcut`, and `BWC2` binary canvas renderer), `bc_calc` (native calculation, CSV, and sort engine), and `bc_sync` (SHA-256 room capability auth, `BCER`/`BCR2` framing, `BCZ1` raw DEFLATE, and `#s=bcz1_` snapshots).
   - **Three selectable grid renderers** (switchable live under **View → Grid**):
     1. **Canvas 2D (`"canvas"`, default):** Google Sheets-style DPR-scaled `<canvas>` grid (`#bc-grid-canvas`) with sticky row/column headers, zero DOM row/cell nodes (`111` total DOM nodes even at 500,000 rows), binary-truncated text using `Plus Jakarta Sans` + `JetBrains Mono`, and positioned DOM overlays for `.bc-cell-editor`, `.bc-fill-knob`, `.bc-popover`, and `.bc-import-card`.
     2. **Blood `BWC2` Canvas (`"blood-bwc2"`):** `blood-web` v4 `web.Canvas2d` emits a real `BWC2` v1 binary command stream (~`24.1 KB` per viewport frame at 50k rows) directly from Blood WASM, replayed onto `#bc-grid-canvas` with zero DOM row/cell nodes (`110` total DOM nodes).
@@ -17,20 +35,14 @@ Works completely offline locally, or pairs with the included blind E2EE WebSocke
     - Opcodes: `OP_INIT`, `OP_LOAD`, `OP_PATCH`, `OP_READ`, `OP_CLOSE`, `OP_PARSE_CSV`, `OP_EXPORT_CSV`, `OP_SORT_ROWS`, `OP_GET_RANGE (9)`, `OP_LOAD_STRUCT (10)`, and `OP_BENCH_INFO (11)`.
     - Flat RPN bytecode compiler & stack-machine VM (`+ - * / ()`, unary `-`, `cell()`, `sum(range())`, `avg(range())`, `range().reduce((a, b) => a + b, 0)`, `range().length`, `range().filter(x => x === "...").length`, trailing `+ " suffix"`, `Math.{abs,round,floor,ceil,min,max}`, `#CYCLE!`, `#NO_EXCEL`, `#REF!`, `#ERR!`), iterative BFS dirty-subgraph discovery, and **zero-recursion iterative 3-color topological sort**.
     - **Native Blood WASM CSV/TSV & Sort:** RFC-4180 CSV/TSV parser (UTF-8 BOM handling, quoted commas, `""` escaping, direct DAG evaluation), RFC-4180 CSV serializer, and zero-recursion bottom-up iterative merge sort.
-- **Sync-Ready Operation Log (`public/sync-log.js`):**
-  - Pure ES module with **zero React and zero network dependencies** ready for drop-in future `blood-web` `pkg/sync` transport wiring:
-    - All workbook edits (`set_cell`, `set_cells_batch`, `set_style`, `add_sheet`, `rename_sheet`, `delete_sheet`) flow through `engine.commitOp()`.
-    - Compact little-endian **`BCS1`** binary wire codec (`encodeOpsBinary` / `decodeOpsBinary`), Lamport logical clock, and per-key Last-Write-Wins (`LWW`) conflict resolution (`compareVersions` tie-broken by `clientId`).
-    - Public hooks on `BloodcellsEngine`: `commitOp`, `subscribeOps`, `applyRemoteOp`, `applyRemoteOps`, `exportSnapshot`, `importSnapshot`, and `getSyncLog`.
-    - Dropping in a live transport later takes ~3 lines:
-      ```js
-      const unsub = engine.subscribeOps((op) => transport.send(encodeOpsBinary([op])));
-      transport.onMessage((bytes) => engine.applyRemoteOps(decodeOpsBinary(bytes)));
-      transport.onJoin(() => transport.sendSnapshot(engine.exportSnapshot()));
-      ```
-- **Tier-2 Sandboxed JS Formula Evaluator (`#bc-formula-sandbox` + `public/formula-worker.js`):**
-  - Arbitrary JavaScript outside Blood WASM's bytecode subset routes automatically to an opaque-origin iframe (`sandbox="allow-scripts"`, `location.origin === "null"`, strict CSP `default-src 'none'; ...`) running a dedicated `blob:` Web Worker with frozen ambient globals, `ev.source` validation, and a kill/respawn watchdog (`350 ms` for interactive edits/patches, `1200 ms` for bulk loads > 2,000 cells → `#TIMEOUT!`). Promotes seamlessly back to Blood WASM once arbitrary JS cells are cleared.
-- **Thin Browser-API Adapter (`public/bloodcells-engine.js`):**
+- **Rooms (`src/collab.js`, `src/sync-log.js`):**
+  - Every cell value, format, style, sheet name, sheet deletion, the tab order and the document name has a version: a Lamport clock and the id of whoever wrote it. The highest version wins, in whatever order changes arrive.
+  - Live changes travel as small operations in the binary `BCS1` format. Whoever connects also sends their whole workbook and gets the others' back, and both sides merge. So edits made while offline, or while the server restarts, are kept.
+  - All changes go through `editCells` and the sheet functions next to it in `src/engine.js`, which also record undo history. Undo only takes back your own changes.
+  - Messages are AES-256-GCM encrypted, up to 4 MB each. A workbook that is larger after compression cannot be shared live.
+- **Tier-2 Sandboxed JS Formula Evaluator (`#bc-formula-sandbox` + `src/formula-worker.js`):**
+  - Arbitrary JavaScript outside Blood WASM's bytecode subset routes automatically to an opaque-origin iframe (`sandbox="allow-scripts"`, `location.origin === "null"`, strict CSP `default-src 'none'; ...`) running a dedicated `blob:` Web Worker with frozen ambient globals, `ev.source` validation, and a kill/respawn watchdog (`350 ms` for interactive edits/patches, `1200 ms` for bulk loads > 2,000 cells → `#TIMEOUT!`). A sheet with a formula that reads a text cell goes the same way, because Blood's engine only calculates with numbers. The sheet returns to Blood once no formula needs JavaScript. One difference remains: `range(…).reduce((a, b) => a + b, 0)` skips text in Blood and joins it in JavaScript, so use `sum(range(…))` for ranges with text.
+- **Thin Browser-API Adapter (`src/engine.js`):**
   - Bridges browser APIs `blood-web` v4 lacks (`canvas` pointer hit-testing, `scroll`, `contextmenu`, `copy`/`cut`/`paste`, `dragover`/`drop`, `resize`, global drag selection & auto-scroll, `FileReader`/`Blob`), and routes `BWC2` magic-byte frames in `window.__bw_caps.canvas2d`.
 
 ## Benchmarks
@@ -38,8 +50,8 @@ Works completely offline locally, or pairs with the included blind E2EE WebSocke
 Run the reproducible harnesses yourself:
 
 ```bash
-npm run bench:calc    # Isolated 20s-timeout calc benchmarks vs Typed-Array JS, HyperFormula 4.0.0 & IronCalc 0.10.0
-npm run bench:render  # Real headless Chromium renderer benchmark (50,000 rows) across all 3 grid modes
+bun run bench:calc    # Isolated 20s-timeout calc benchmarks vs Typed-Array JS, HyperFormula 4.0.0 & IronCalc 0.10.0
+bun run bench:render  # Real headless Chromium renderer benchmark (50,000 rows) across all 3 grid modes
 ```
 
 ### Calc Engine Benchmark (Canonical `3N + 1` Formula Workload)
@@ -76,37 +88,9 @@ Measured via `benchmarks/render-bench.mjs` (`benchmarks/render-results.json`, so
 
 On real GPU-accelerated displays Canvas2D paints significantly faster than software SwiftShader; even in headless Chromium, `canvas` cuts scroll p95 tail latency by **3.1×** (`35 ms` vs `108.5 ms`) and shrinks DOM count by **5.2×** (`111` vs `582`).
 
-## Scripts
-
-- `npm run dev` — start Express + Vite dev server and blind E2EE WebSocket relay (port 3000)
-- `npm run start` — run production server directly on Node 22 (`NODE_ENV=production node server.ts`)
-- `npm run build` — production Vite build (`dist/`)
-- `npm run build:blood` — recompile `bloodcells/` (`bw_call` + `bc_calc` + `bc_sync`) to `public/bloodcells.wasm` (requires `blood` + `clang`/`wasm-ld`)
-- `npm run plan` — preview Fly.io infrastructure changes via Alchemy (`alchemy plan --stage prod`)
-- `npm run deploy` — build and deploy to Fly.io via Alchemy (`alchemy deploy --stage prod`)
-- `npm run destroy` — tear down Fly.io resources via Alchemy (`alchemy destroy --stage prod`)
-- `npm run test:e2e` — run real headless Chromium E2E & stress test suite (`e2e/bloodcells.e2e.mjs`) against `http://127.0.0.1:3000/`
-- `npm run bench:calc` — run isolated calc engine benchmarks vs Typed-Array JS, HyperFormula 4.0.0, and IronCalc 0.10.0
-- `npm run bench:render` — run real-Chromium 50k-row renderer benchmark across `canvas`, `blood-bwc2`, and `dom`
-
-## Deploying to Fly.io (Alchemy)
-
-Bloodcells deploys to [Fly.io](https://fly.io) using [Alchemy v2](https://alchemy.run) (`alchemy.run.ts`) and a multi-stage `Dockerfile` (stage 1 compiles `public/bloodcells.wasm` with Blood `v0.0.28`, stage 2 builds `dist/` and prunes devDependencies, stage 3 runs `server.ts` as a non-root user on Node 22).
-
-1. Authenticate with Fly.io (either `npx alchemy profile edit --profile default --add Fly` or export `FLY_API_TOKEN` from `fly tokens create org`).
-2. Optionally customize `.env` / environment variables (`FLY_APP_NAME`, `FLY_REGION`, `FLY_REMOTE_BUILD=true` if you don't have local Docker).
-3. Plan and deploy:
-
-```bash
-FLY_API_TOKEN=... npm run plan
-FLY_API_TOKEN=... npm run deploy
-```
-
-By default this provisions a single Fly Machine (`shared-cpu-1x`, 256 MB, `autostop: "suspend"`, `minMachinesRunning: 0`) with free shared IPv4 + IPv6, TLS/HTTPS + WebSocket support on ports 80/443, and `/api/health` checks. Keeping `count: 1` ensures all peers in the same E2EE room (`/ws/room/:roomId`) connect to the same in-memory blind relay.
-
 ## E2E & Stress Tests
 
-All **22/22 tests** in `e2e/bloodcells.e2e.mjs` drive the live app in headless Chromium (`playwright-core`) — zero unit tests:
+The 28 tests in `e2e/bloodcells.e2e.mjs` drive the built app in Chromium. There are no unit tests:
 
 1. Zero-React WASM boot on default `<canvas>` grid (0 DOM row/cell nodes), Q4_Metrics DAG (`blood-wasm`), and live dependency highlighting
 2. Formula bar commit, inline double-click edit on canvas, keyboard navigation, and undo/redo
@@ -125,8 +109,16 @@ All **22/22 tests** in `e2e/bloodcells.e2e.mjs` drive the live app in headless C
 15. **Stress — Tier-2 JS sandbox worker at 15,000 live formulas + 3,000-deep dependency chain** (mixed with arbitrary JS expression, incremental `patch` delta edit, clean promotion back to Blood WASM)
 16. **Stress — Blood WASM 150,000 live formulas (flat arenas) + native Blood CSV parse, iterative merge sort & RFC-4180 export**
 17. **Blood `blood-web` v4 keyed DOM renderer mode** (switches via View menu, verifies `__bh` handles on `#bc-scroller`, `.bc-row`, `.bc-cell`, `.bc-fill-knob`, `.bc-popover`, and `.bc-import-card`, plus preserved scroll identity across edits)
-18. **Sync-ready op log (`BCS1`):** `commitOp` → `subscribeOps` → binary `encodeOpsBinary` / `decodeOpsBinary` round-trip → Lamport LWW stale rejection & newer win → snapshot export/import convergence
+18. **Operations:** binary round-trip, the newest version wins for each cell, snapshot restore
 19. **All 3 grid renderer modes:** switches cleanly between `canvas` (default), `blood-bwc2` (non-empty `BWC2` binary frames), and `dom` (keyed DOM rows/cells) with zero console or page errors
 20. **Accessibility (a11y):** `blood-web` ARIA roles/states (`menubar`, `toolbar`, `tablist`, `aria-pressed`, `aria-expanded`, `aria-selected`, `aria-invalid`, `alertdialog`), polite & assertive `aria-live` regions mounted outside modal `inert` workspace, focusable `<canvas role="grid">` with `aria-activedescendant` fallback cell, `Escape` dismissal for menus and Share modal via `blood-web` `v.on_shortcut`, keyboard-navigable context menus with focus restoration, and full DOM `grid`/`columnheader`/`rowheader`/`gridcell` roles
+21. **Rooms, two browsers:** refused without the right key, only encrypted messages, presence, undo per person
+22. **Snapshot links** that hold the whole workbook, without a server
+23. **Every kind of change reaches the others:** formats, sorting, undo, CSV import, samples, and sheets added by both at once
+24. **The server restarts while three people edit:** nothing is lost, and a late joiner sees the same workbook
+25. **A workbook from before joining stays private**
+26. **Phone layout**
+27. **The canvas follows the window size**
+28. **Formulas that read text cells**, and pasting blank cells and quoted text
 
-See [`BLOOD_NOTES.md`](./BLOOD_NOTES.md) for audited upstream `anomalyco/blood` and `anomalyco/blood-web` bugs and limitations worth filing on GitHub.
+See [`BLOOD_NOTES.md`](./BLOOD_NOTES.md) for what Blood and blood-web lack, with links to the issues, and [`docs/blood-limits.md`](./docs/blood-limits.md) for how far Blood itself can go.

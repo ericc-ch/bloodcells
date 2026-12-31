@@ -1,6 +1,6 @@
-/// Bloodcells Native Spreadsheet Formula, DAG, CSV & Sort Engine in Blood 0.0.26.
+/// Bloodcells Native Spreadsheet Formula, DAG, CSV & Sort Engine in Blood.
 ///
-/// Compiled into `public/bloodcells.wasm` alongside the `blood-web` v4 UI island (`bw_call`).
+/// Compiled into `src/bloodcells.wasm` alongside the `blood-web` v4 UI island (`bw_call`).
 /// Uses flat contiguous arenas for bytecode, dependencies, range deps, strings, and intrusive
 /// linked-list reverse adjacency so 150,000+ live formulas allocate zero inner `Vec`s per cell.
 ///
@@ -113,6 +113,8 @@ pub struct CalcSheet {
     pub cur_gen: u32
     pub formula_count: u32
     pub unsupported_count: u32
+    /// The last evaluation read a text cell. The VM only has numbers, so JavaScript has to evaluate the sheet.
+    pub reads_text: bool
     pub last_dirty_count: u32
     pub last_out: Vec<u8>
 }
@@ -160,6 +162,7 @@ priv fn CalcSheet.new() -> CalcSheet {
         cur_gen: 1u32,
         formula_count: 0u32,
         unsupported_count: 0u32,
+        reads_text: false,
         last_dirty_count: 0u32,
         last_out: [],
     }
@@ -1369,6 +1372,7 @@ priv fn eval_slot_vm(mut sh: CalcSheet, slot: u32, mut stack: Vec<f64>) {
                 if sh.has_val[cached] {
                     stack.push(sh.num_vals[cached])
                 } else {
+                    if sh.has_text_val[cached] { sh.reads_text = true }
                     stack.push(0.0)
                 }
             } else {
@@ -1751,7 +1755,7 @@ priv fn handle_load(mut sh: CalcSheet, arg: u32, input: [u8]) {
     }
 
     let _ = eval_dirty_slots(mut next, dirty_list, gen)
-    encode_response(mut next, 0u8, [], true, arg == 1u32)
+    encode_response(mut next, if next.reads_text { 1u8 } else { 0u8 }, [], true, arg == 1u32)
     sh = move next
 }
 
@@ -1925,6 +1929,7 @@ priv fn handle_patch(mut sh: CalcSheet, arg: u32, input: [u8]) {
         }
     }
 
+    sh.reads_text = false
     let order = eval_dirty_slots(mut sh, dirty_list, gen)
 
     let changed: Vec<u32> = []
@@ -1946,7 +1951,7 @@ priv fn handle_patch(mut sh: CalcSheet, arg: u32, input: [u8]) {
             }
         }
     }
-    encode_response(mut sh, 0u8, changed, false, arg == 1u32)
+    encode_response(mut sh, if sh.reads_text { 1u8 } else { 0u8 }, changed, false, arg == 1u32)
 }
 
 // --- Native Blood WASM RFC-4180 CSV / TSV Parser (OP_PARSE_CSV) ---

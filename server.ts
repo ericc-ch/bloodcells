@@ -1,14 +1,16 @@
+// Serves the page and passes encrypted messages between the people in a room. It cannot read them, and
+// it stores nothing: the workbook lives in the browsers.
 import crypto from "node:crypto";
-import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import express from "express";
 import { WebSocket, WebSocketServer } from "ws";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === "production";
+// The public address, set in alchemy.run.ts. Requests for any other host, such as *.fly.dev, are refused, so
+// that there is one address and Cloudflare is always in front of it.
+const SITE_HOST = process.env.SITE_HOST;
 
 // Blind E2EE relay constants matching bloodcells/sync.blood & anomalyco/bleed
 const BCER_MIN_BYTES = 41; // 13-byte header + 12-byte IV + 16-byte GCM tag
@@ -20,7 +22,6 @@ const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_AUTH_BYTES = 256;
 const AUTH_TIMEOUT_MS = 10_000;
 const IDLE_TIMEOUT_MS = 120_000;
-const ROOM_EMPTY_TTL_MS = 60_000;
 const MAX_ROOMS = 512;
 const MAX_PEERS_PER_ROOM = 64;
 const MAX_WS_PER_IP = 64;
@@ -52,7 +53,6 @@ function parseBcerKind(buf: Buffer): number {
 interface RoomState {
   id: string;
   peers: Set<AuthedPeer>;
-  emptyTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface AuthedPeer {
@@ -70,12 +70,14 @@ const startedAtMs = Date.now();
 let cursorsDropped = 0;
 let bytesRelayed = 0;
 
+/** Cloudflare puts the visitor's address in a header. Without Cloudflare, in development, there is no header. */
 function getClientIp(req: http.IncomingMessage): string {
-  const flyIp = req.headers["fly-client-ip"];
-  if (typeof flyIp === "string" && flyIp.length > 0) return flyIp.trim();
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
-  return req.socket.remoteAddress || "unknown";
+  const ip = req.headers["cf-connecting-ip"];
+  return typeof ip === "string" ? ip : (req.socket.remoteAddress ?? "unknown");
+}
+
+function isWrongHost(req: http.IncomingMessage): boolean {
+  return SITE_HOST !== undefined && req.headers.host !== SITE_HOST;
 }
 
 function sendJson(ws: WebSocket, obj: unknown) {
@@ -101,12 +103,8 @@ function attachPeerToRoom(peer: AuthedPeer) {
   let room = rooms.get(peer.roomId);
   if (!room) {
     if (rooms.size >= MAX_ROOMS) return false;
-    room = { id: peer.roomId, peers: new Set(), emptyTimer: null };
+    room = { id: peer.roomId, peers: new Set() };
     rooms.set(peer.roomId, room);
-  }
-  if (room.emptyTimer) {
-    clearTimeout(room.emptyTimer);
-    room.emptyTimer = null;
   }
   if (room.peers.size >= MAX_PEERS_PER_ROOM) return false;
   room.peers.add(peer);
@@ -131,10 +129,7 @@ function detachPeer(peer: AuthedPeer) {
   if (!room) return;
   room.peers.delete(peer);
   if (room.peers.size === 0) {
-    room.emptyTimer = setTimeout(() => {
-      const r = rooms.get(peer.roomId);
-      if (r && r.peers.size === 0) rooms.delete(peer.roomId);
-    }, ROOM_EMPTY_TTL_MS);
+    rooms.delete(peer.roomId);
   } else {
     broadcastPeerCount(room);
   }
@@ -179,6 +174,12 @@ async function start() {
     });
   });
 
+  // After the health check, because Fly asks for that by IP address.
+  app.use((req, res, next) => {
+    if (isWrongHost(req)) res.status(403).send("Forbidden");
+    else next();
+  });
+
   const server = http.createServer(app);
   const wss = new WebSocketServer({
     noServer: true,
@@ -189,6 +190,10 @@ async function start() {
   const allPeers = new Set<AuthedPeer>();
 
   server.on("upgrade", (req, socket, head) => {
+    if (isWrongHost(req)) {
+      socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+      return;
+    }
     let pathname = "";
     try {
       const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -315,30 +320,16 @@ async function start() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, "dist");
+    const distDir = path.resolve(import.meta.dirname, "dist");
     app.use(
       express.static(distDir, {
         setHeaders(res, filePath) {
-          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
-            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-          } else if (filePath.endsWith(".html")) {
-            res.setHeader("Cache-Control", "no-cache");
-          } else {
-            res.setHeader("Cache-Control", "public, max-age=300, must-revalidate");
-          }
+          // Names in assets/ contain a hash. Everything else is checked for changes on every visit.
+          const hashed = filePath.startsWith(path.join(distDir, "assets") + path.sep);
+          res.setHeader("Cache-Control", hashed ? "public, max-age=31536000, immutable" : "no-cache");
         },
       }),
     );
-    app.get("*", (req, res, next) => {
-      if (req.path.startsWith("/api/") || req.path.startsWith("/ws/")) return next();
-      const indexFile = path.resolve(distDir, "index.html");
-      if (indexFile.startsWith(distDir + path.sep) && fs.existsSync(indexFile)) {
-        res.setHeader("Cache-Control", "no-cache");
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send("Not found");
-      }
-    });
   }
 
   let shuttingDown = false;
@@ -347,9 +338,6 @@ async function start() {
     shuttingDown = true;
     console.log(`Received ${signal}, closing Bloodcells server...`);
     clearInterval(idleTimer);
-    for (const room of rooms.values()) {
-      if (room.emptyTimer) clearTimeout(room.emptyTimer);
-    }
     for (const peer of allPeers) {
       if (peer.authTimer) clearTimeout(peer.authTimer);
       try {

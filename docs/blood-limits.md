@@ -1,7 +1,7 @@
 # Pushing Blood's limits with bloodcells
 
 Measured Dec 30, 2026. Blood 0.0.26 (what blood-web pins), blood-web dev at 7455e0e, bloodcells at 039868f.
-"PC" = Helium (Chrome 159) on gl503ge in a background tab, no game running. "Cloud" = Node 22 on a 4-core 2.3 GHz Xeon.
+"PC" = Helium (Chrome 159) in a background tab, no game running. "Cloud" = Node 22 on a 4-core 2.3 GHz Xeon.
 
 ## Bad news first
 - Bloodcells doesn't test Blood today. Blood draws the menus and bars; JavaScript holds the sheet, the formulas and the grid.

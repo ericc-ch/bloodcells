@@ -3,7 +3,7 @@
 /// Renders the entire application DOM (header, menus, toolbar, formula bar, virtualized spreadsheet
 /// grid, inline cell editor, fill handle, CSV dropzone card, #CYCLE!/#NO_EXCEL popovers, sheet tabs,
 /// status summary, and share dialog) inside a freestanding `wasm32-unknown-unknown` island.
-/// Communicates with the thin browser-API adapter (`public/bloodcells-engine.js`) via
+/// Communicates with the thin browser-API adapter (`src/engine.js`) via
 /// `Cmds.canvas2d` (`OP_CMD_CAP`), `#bc-sync-input`, and `#bc-grid-sync-input`.
 namespace bloodcells
 

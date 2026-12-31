@@ -1,6 +1,6 @@
 /// Bloodcells pure-Blood sync & E2EE framing module (`bc_sync`), modeled on `anomalyco/bleed`.
 ///
-/// Compiled directly into `public/bloodcells.wasm` alongside `bw_call` and `bc_calc` (zero extra
+/// Compiled directly into `src/bloodcells.wasm` alongside `bw_call` and `bc_calc` (zero extra
 /// `.wasm` files, zero JS dependencies, zero WASM imports).
 ///
 /// Operations (`bc_sync(op, h, arg, input, mut out) -> u64`):

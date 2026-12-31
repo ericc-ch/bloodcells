@@ -1,9 +1,11 @@
-// bc-collab.js — E2EE Live Room & Snapshot Coordinator for Bloodcells.
-// Uses pure-Blood `bc_sync` in `bloodcells.wasm` for SHA-256 room capability derivation,
-// BCER/BCR2 envelopes, BCZ1 raw DEFLATE compression, #s=bcz1_ snapshots, and WCAG-AA peer colors.
-// Uses `bc-net-shim.js` strictly as the thin Web-API syscall boundary (WebSocket, BroadcastChannel, AES-256-GCM).
+// Live rooms and snapshot links, both end-to-end encrypted or without a server at all.
+// Blood (bc_sync in bloodcells.wasm) derives the room id, frames messages and compresses them.
+// net-shim.js wraps the browser APIs that Blood cannot reach: WebSocket, BroadcastChannel and AES-GCM.
+//
+// Whoever connects sends HELLO and their workbook, and everybody already there answers with theirs. Both
+// sides merge (see sync-log.js), so nobody has to remember what somebody else might have missed.
 
-import { createNetShim } from "./bc-net-shim.js";
+import { createNetShim } from "./net-shim.js";
 import { encodeOpsBinary, decodeOpsBinary } from "./sync-log.js";
 
 const SYNC_OP = {
@@ -29,16 +31,15 @@ export const RELAY_KIND = Object.freeze({ SYNC: 1, SIGNAL: 2, CURSOR: 3 });
 // Inner encrypted protocol message tags (inside BCR2 plaintext)
 const MSG_HELLO = 1;
 const MSG_OPS = 2;
-const MSG_SNAPSHOT_REQ = 3;
-const MSG_SNAPSHOT = 4;
-const MSG_PRESENCE = 5;
-const MSG_BYE = 6;
+const MSG_SNAPSHOT = 3;
+const MSG_PRESENCE = 4;
+const MSG_BYE = 5;
 
 const PEER_STALE_MS = 15_000;
 const PRESENCE_HEARTBEAT_MS = 10_000;
 const RECONNECT_BASE_MS = 500;
 const RECONNECT_MAX_MS = 15_000;
-const MAX_PENDING_OPS = 4096;
+const MAX_FRAME_BYTES = 4 * 1024 * 1024; // the relay disconnects whoever sends more, see server.ts
 
 const textEnc = new TextEncoder();
 const textDec = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -247,13 +248,14 @@ export class BloodcellsCollab {
     this.wsAuthed = false;
     this.status = "local"; // local | connecting | connected | reconnecting | offline
     this.relayPeerCount = 0;
-    this.isCreator = false;
-    this.hasJoinedOnce = false;
+    this.joinedByLink = false;
     this.txEpoch = randomPeerIdU64();
     this.txSeq = { 1: 0n, 2: 0n, 3: 0n };
     this.rxReplay = new Map(); // `${peerHex}:${kind}` -> { epoch, maxSeq }
-    this.peers = new Map(); // peerHex -> { peerHex, name, color, sheetId, sheetName, activeCell, selLabel, editing, lastSeenMs }
-    this.pendingOps = [];
+    this.peers = new Map(); // peerHex -> what _upsertPeer builds
+    // Encrypting takes longer for longer messages. These two keep messages in order anyway.
+    this.sending = Promise.resolve();
+    this.receiving = Promise.resolve();
     this.lastPresenceSig = "";
     this.reconnectAttempts = 0;
     this.reconnectTimer = null;
@@ -262,10 +264,9 @@ export class BloodcellsCollab {
     this._unsubOps = null;
     this._nextKeyId = 1;
     this._nextWsId = 1;
-    this.lastSentFrameKind = 0;
 
     this.net = createNetShim({
-      onBcMsg: (bytes) => this._handleIncomingFrame(bytes, "bc"),
+      onBcMsg: (bytes) => this._receive(bytes, "bc"),
       onWsOpen: (id) => {
         if (id !== this.wsId) return;
         this.wsOpen = true;
@@ -277,7 +278,7 @@ export class BloodcellsCollab {
         if (typeof data === "string") {
           this._handleWsControl(data);
         } else {
-          this._handleIncomingFrame(data, "ws");
+          this._receive(data, "ws");
         }
       },
       onWsClose: (id) => {
@@ -347,15 +348,10 @@ export class BloodcellsCollab {
     if (!token) return false;
     const bridge = await this.ensureBridge();
     const raw = bridge.inflateB64(token);
-    if (!raw.byteLength) return false;
-    try {
-      const snap = JSON.parse(textDec.decode(raw));
-      const ok = this.engine.importSnapshot(snap);
-      if (ok) this.engine.showToast("Loaded workbook snapshot from link");
-      return ok;
-    } catch {
-      return false;
-    }
+    if (!raw.byteLength) throw new Error("The snapshot link is damaged");
+    this.engine.importSnapshot(JSON.parse(textDec.decode(raw)));
+    this.engine.showToast("Loaded workbook snapshot from link");
+    return true;
   }
 
   async startNewRoom() {
@@ -366,7 +362,7 @@ export class BloodcellsCollab {
     const derived = bridge.deriveRoom(keyBytes);
     if (!derived) throw new Error("Failed to derive room credentials");
     const keyB64 = toB64Url(keyBytes);
-    await this._enterRoom(derived.roomId, keyB64, keyBytes, derived.capHex, true);
+    await this._enterRoom(derived.roomId, keyB64, keyBytes, derived.capHex);
     keyBytes.fill(0);
     return this.getShareLink();
   }
@@ -381,24 +377,24 @@ export class BloodcellsCollab {
       this.engine.showToast("Invalid room link");
       return false;
     }
-    await this._enterRoom(link.roomId, link.keyB64, link.keyBytes, derived.capHex, false);
+    this.leaveRoom({ updateUrl: false });
+    // The workbook from before joining is private, so it must not be merged into the room.
+    this.engine.resetWorkbook();
+    this.joinedByLink = true;
+    await this._enterRoom(link.roomId, link.keyB64, link.keyBytes, derived.capHex);
     link.keyBytes.fill(0);
     return true;
   }
 
-  async _enterRoom(roomId, keyB64, keyBytes, capHex, isCreator) {
-    this.leaveRoom({ updateUrl: false });
+  async _enterRoom(roomId, keyB64, keyBytes, capHex) {
     this.roomId = roomId;
     this.keyB64 = keyB64;
     this.capHex = capHex;
-    this.isCreator = isCreator;
-    this.hasJoinedOnce = false;
     this.status = "connecting";
     this.txEpoch = randomPeerIdU64();
     this.txSeq = { 1: 0n, 2: 0n, 3: 0n };
     this.rxReplay.clear();
     this.peers.clear();
-    this.pendingOps = [];
     this.lastPresenceSig = "";
     this.reconnectAttempts = 0;
 
@@ -426,10 +422,11 @@ export class BloodcellsCollab {
 
   leaveRoom({ updateUrl = true } = {}) {
     if (!this.roomId && !this.wsId) return;
-    if (this.roomId && this.wsAuthed && this.keyId) {
-      // Best-effort encrypted bye frame
-      this._sendEncrypted(RELAY_KIND.CURSOR, wrapInner(MSG_BYE, new Uint8Array(0))).catch(() => {});
-    }
+    const { wsId, keyId } = this;
+    this._send(RELAY_KIND.CURSOR, wrapInner(MSG_BYE, new Uint8Array(0))).then(() => {
+      this.net.wsClose(wsId, 1000, "leave");
+      this.net.aesDrop(keyId);
+    });
     if (this._unsubOps) {
       this._unsubOps();
       this._unsubOps = null;
@@ -439,24 +436,18 @@ export class BloodcellsCollab {
       this.reconnectTimer = null;
     }
     this._stopTimers();
-    if (this.wsId) {
-      this.net.wsClose(this.wsId, 1000, "leave");
-      this.wsId = 0;
-    }
     this.net.bcClose();
-    if (this.keyId) {
-      this.net.aesDrop(this.keyId);
-      this.keyId = 0;
-    }
+    this.wsId = 0;
+    this.keyId = 0;
     this.wsOpen = false;
     this.wsAuthed = false;
     this.roomId = "";
     this.keyB64 = "";
     this.capHex = "";
     this.status = "local";
+    this.joinedByLink = false;
     this.relayPeerCount = 0;
     this.peers.clear();
-    this.pendingOps = [];
     this.rxReplay.clear();
     if (updateUrl && parseRoomHash(window.location.hash)) {
       try {
@@ -528,30 +519,15 @@ export class BloodcellsCollab {
       this.status = "connected";
       this.reconnectAttempts = 0;
       this.relayPeerCount = Number(msg.peers) || 1;
-      const isReconnect = this.hasJoinedOnce;
-      this.hasJoinedOnce = true;
-
-      // Bleed rule: flush offline edits BEFORE sending HELLO so remote snapshots merge cleanly.
-      if (this.pendingOps.length > 0) {
-        const batch = this.pendingOps.splice(0, this.pendingOps.length);
-        this._sendOpsNow(batch);
-      }
-
-      const hello = {
-        peer: this.peerHex,
-        name: this.displayName,
-        color: this.peerColor,
-        clock: this.engine.getSyncLog().clock,
-        isReconnect,
-      };
-      this._sendEncrypted(RELAY_KIND.SYNC, wrapInner(MSG_HELLO, textEnc.encode(JSON.stringify(hello))));
-
-      // Fresh joiner requests an authoritative encrypted snapshot from any live peer.
-      if (!this.isCreator && !isReconnect) {
-        this._sendEncrypted(RELAY_KIND.SYNC, wrapInner(MSG_SNAPSHOT_REQ, new Uint8Array(0)));
-      }
+      const hello = { name: this.displayName, color: this.peerColor };
+      this._send(RELAY_KIND.SYNC, wrapInner(MSG_HELLO, textEnc.encode(JSON.stringify(hello))));
+      this._sendWorkbook();
       this.sendPresence(true);
       this._notifyUi();
+      if (this.joinedByLink && this.relayPeerCount === 1 && this.engine.syncLog.clock === 0) {
+        // The room has no storage, so there is nobody to get the workbook from.
+        this.engine.showToast("Nobody else is here. Their workbook appears when they are back");
+      }
     } else if (msg.type === "peers") {
       this.relayPeerCount = Number(msg.peers) || 1;
       this._notifyUi();
@@ -561,23 +537,15 @@ export class BloodcellsCollab {
   }
 
   _onLocalOp(op) {
-    if (!this.roomId) return;
-    if (this.wsAuthed) {
-      this._sendOpsNow([op]);
-    } else {
-      this.pendingOps.push(op);
-      if (this.pendingOps.length > MAX_PENDING_OPS) {
-        this.pendingOps.splice(0, this.pendingOps.length - MAX_PENDING_OPS);
-      }
-    }
+    this._send(RELAY_KIND.SYNC, wrapInner(MSG_OPS, this.syncBridge.deflateRaw(encodeOpsBinary([op]))));
   }
 
-  _sendOpsNow(ops) {
-    if (!ops.length || !this.syncBridge) return;
-    const raw = encodeOpsBinary(ops);
-    const comp = this.syncBridge.deflateRaw(raw);
-    const inner = wrapInner(MSG_OPS, comp.byteLength ? comp : raw);
-    this._sendEncrypted(RELAY_KIND.SYNC, inner);
+  /** Sends the whole workbook, unless nobody has changed anything yet: then the others have the same one. */
+  _sendWorkbook() {
+    const snap = this.engine.exportSnapshot();
+    if (snap.clock === 0) return;
+    const bytes = this.syncBridge.deflateRaw(textEnc.encode(JSON.stringify(snap)));
+    this._send(RELAY_KIND.SYNC, wrapInner(MSG_SNAPSHOT, bytes));
   }
 
   sendPresence(force = false) {
@@ -586,11 +554,9 @@ export class BloodcellsCollab {
     if (!sh) return;
     const bounds = this.engine.getSelectionBounds(sh);
     const payload = {
-      peer: this.peerHex,
       name: this.displayName,
       color: this.peerColor,
       sheetId: sh.id,
-      sheetName: sh.name,
       activeCell: sh.activeCell,
       sel: bounds.isRange ? [bounds.c0, bounds.r0, bounds.c1, bounds.r1] : null,
       selLabel: bounds.label,
@@ -599,25 +565,36 @@ export class BloodcellsCollab {
     const sig = JSON.stringify(payload);
     if (!force && sig === this.lastPresenceSig) return;
     this.lastPresenceSig = sig;
-    this._sendEncrypted(RELAY_KIND.CURSOR, wrapInner(MSG_PRESENCE, textEnc.encode(sig)));
+    this._send(RELAY_KIND.CURSOR, wrapInner(MSG_PRESENCE, textEnc.encode(sig)));
   }
 
-  async _sendEncrypted(kind, innerBytes) {
-    if (!this.roomId || !this.keyId || !this.syncBridge) return;
-    try {
-      const seq = (this.txSeq[kind] || 0n) + 1n;
-      this.txSeq[kind] = seq;
-      const wrapped = this.syncBridge.packBcr2(this.txEpoch, seq, innerBytes);
-      const iv = new Uint8Array(12);
-      crypto.getRandomValues(iv);
-      const aad = this.syncBridge.packAad(this.peerId, kind, this.roomId);
-      const ct = await this.net.aesEncrypt(this.keyId, iv, aad, wrapped);
-      const frame = this.syncBridge.packFrame(this.peerId, kind, iv, ct);
-      if (!frame.byteLength) return;
-      this.lastSentFrameKind = kind;
-      if (this.wsAuthed && this.wsId) this.net.wsSendBin(this.wsId, frame);
-      this.net.bcSend(frame);
-    } catch {}
+  /**
+   * Encrypts and sends a message to the others in the room, through the relay and to other tabs of this
+   * browser. A message that the relay connection does not carry is not sent again: _sendWorkbook covers it
+   * after the next connect.
+   */
+  _send(kind, innerBytes) {
+    const { roomId, keyId, wsId, wsAuthed } = this;
+    this.sending = this.sending
+      .then(() => this._encryptAndSend(kind, innerBytes, { roomId, keyId, wsId: wsAuthed ? wsId : 0 }))
+      .catch((err) => console.error("Could not send a room message:", err));
+    return this.sending;
+  }
+
+  async _encryptAndSend(kind, innerBytes, { roomId, keyId, wsId }) {
+    const seq = this.txSeq[kind] + 1n;
+    this.txSeq[kind] = seq;
+    const wrapped = this.syncBridge.packBcr2(this.txEpoch, seq, innerBytes);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const aad = this.syncBridge.packAad(this.peerId, kind, roomId);
+    const ct = await this.net.aesEncrypt(keyId, iv, aad, wrapped);
+    const frame = this.syncBridge.packFrame(this.peerId, kind, iv, ct);
+    if (frame.byteLength > MAX_FRAME_BYTES) {
+      this.engine.showToast("This workbook is too large to share live");
+      return;
+    }
+    if (wsId) this.net.wsSendBin(wsId, frame);
+    this.net.bcSend(frame);
   }
 
   _checkReplay(senderHex, kind, epoch, seq) {
@@ -632,89 +609,53 @@ export class BloodcellsCollab {
     return true;
   }
 
-  async _handleIncomingFrame(frameBytes, source) {
-    if (!this.roomId || !this.keyId || !this.syncBridge) return;
-    const unpacked = this.syncBridge.unpackFrame(frameBytes);
-    if (!unpacked) return;
-    if (unpacked.senderPeer === this.peerId) return;
+  _receive(frameBytes, source) {
+    this.receiving = this.receiving
+      .then(() => this._handleFrame(frameBytes, source))
+      .catch((err) => console.error("Could not handle a room message:", err));
+  }
+
+  async _handleFrame(frameBytes, source) {
+    if (!this.roomId) return;
+    const frame = this.syncBridge.unpackFrame(frameBytes);
+    if (!frame || frame.senderPeer === this.peerId) return;
+    const { roomId, keyId } = this;
+    const aad = this.syncBridge.packAad(frame.senderPeer, frame.kind, roomId);
+    let plain;
     try {
-      const aad = this.syncBridge.packAad(unpacked.senderPeer, unpacked.kind, this.roomId);
-      const plain = await this.net.aesDecrypt(this.keyId, unpacked.iv, aad, unpacked.ciphertext);
-      const bcr2 = this.syncBridge.unpackBcr2(plain);
-      if (!bcr2 || !bcr2.inner.byteLength) return;
-      const senderHex = unpacked.senderPeer.toString(16).padStart(16, "0");
-      if (source === "ws" && !this._checkReplay(senderHex, unpacked.kind, bcr2.epoch, bcr2.seq)) {
-        return;
-      }
-      this._dispatchInner(senderHex, unpacked.senderPeer, bcr2.inner[0], bcr2.inner.subarray(1));
+      plain = await this.net.aesDecrypt(keyId, frame.iv, aad, frame.ciphertext);
     } catch {
-      // Failed GCM auth tag or malformed envelope — silently drop.
+      return; // Not from somebody with the room key.
     }
+    if (this.roomId !== roomId) return;
+    const bcr2 = this.syncBridge.unpackBcr2(plain);
+    if (!bcr2 || !bcr2.inner.byteLength) return;
+    const senderHex = frame.senderPeer.toString(16).padStart(16, "0");
+    if (source === "ws" && !this._checkReplay(senderHex, frame.kind, bcr2.epoch, bcr2.seq)) return;
+    this._dispatchInner(senderHex, frame.senderPeer, bcr2.inner[0], bcr2.inner.subarray(1));
   }
 
   _dispatchInner(senderHex, senderU64, tag, body) {
     switch (tag) {
-      case MSG_HELLO: {
-        try {
-          const info = JSON.parse(textDec.decode(body));
-          this._upsertPeer(senderHex, senderU64, {
-            name: info.name,
-            color: info.color,
-          });
-          // Send our presence back immediately so the joiner sees us on the canvas.
-          this.sendPresence(true);
-        } catch {}
+      case MSG_HELLO:
+        this._upsertPeer(senderHex, senderU64, JSON.parse(textDec.decode(body)));
+        this._sendWorkbook();
+        this.sendPresence(true);
         break;
-      }
-      case MSG_SNAPSHOT_REQ: {
-        // Respond with full raw snapshot (never computed cache values!) compressed via Blood WASM BCZ1.
-        try {
-          const snapJson = JSON.stringify(this.engine.exportSnapshot());
-          const comp = this.syncBridge.deflateRaw(textEnc.encode(snapJson));
-          if (comp.byteLength) {
-            this._sendEncrypted(RELAY_KIND.SYNC, wrapInner(MSG_SNAPSHOT, comp));
-          }
-        } catch {}
+      case MSG_SNAPSHOT:
+        this.engine.mergeSnapshot(JSON.parse(textDec.decode(this.syncBridge.inflateRaw(body))));
         break;
-      }
-      case MSG_SNAPSHOT: {
-        if (this.isCreator) return; // Don't overwrite the room creator's doc with an older joiner snapshot
-        try {
-          const raw = this.syncBridge.inflateRaw(body);
-          if (!raw.byteLength) return;
-          const snap = JSON.parse(textDec.decode(raw));
-          if (this.engine.syncLog.size === 0 || (snap.clock || 0) >= this.engine.syncLog.clock) {
-            this.engine.importSnapshot(snap);
-          }
-        } catch {}
+      case MSG_OPS:
+        this.engine.applyRemoteOps(decodeOpsBinary(this.syncBridge.inflateRaw(body)));
         break;
-      }
-      case MSG_OPS: {
-        try {
-          const isBcz =
-            body.byteLength >= 8 && body[0] === 0x42 && body[1] === 0x43 && body[2] === 0x5a && body[3] === 0x31;
-          const raw = isBcz ? this.syncBridge.inflateRaw(body) : body;
-          if (!raw.byteLength) return;
-          const ops = decodeOpsBinary(raw);
-          if (ops.length) this.engine.applyRemoteOps(ops);
-        } catch {}
+      case MSG_PRESENCE:
+        this._upsertPeer(senderHex, senderU64, JSON.parse(textDec.decode(body)));
         break;
-      }
-      case MSG_PRESENCE: {
-        try {
-          const p = JSON.parse(textDec.decode(body));
-          this._upsertPeer(senderHex, senderU64, p);
-        } catch {}
-        break;
-      }
-      case MSG_BYE: {
+      case MSG_BYE:
         if (this.peers.delete(senderHex)) {
           this.engine.render();
           this._notifyUi();
         }
-        break;
-      }
-      default:
         break;
     }
   }
@@ -725,7 +666,6 @@ export class BloodcellsCollab {
       name: `Guest ${senderHex.slice(-4).toUpperCase()}`,
       color: this.syncBridge ? this.syncBridge.peerColor(senderU64) : "#2f6fd6",
       sheetId: 0,
-      sheetName: "",
       activeCell: "",
       sel: null,
       selLabel: "",
@@ -737,7 +677,6 @@ export class BloodcellsCollab {
       name: patch.name ? String(patch.name).replace(/[\x1c-\x1f]/g, "").slice(0, 28) : prev.name,
       color: typeof patch.color === "string" && /^#[0-9a-fA-F]{6}$/.test(patch.color) ? patch.color : prev.color,
       sheetId: patch.sheetId ?? prev.sheetId,
-      sheetName: patch.sheetName ?? prev.sheetName,
       activeCell: patch.activeCell ?? prev.activeCell,
       sel: patch.sel !== undefined ? patch.sel : prev.sel,
       selLabel: patch.selLabel ?? prev.selLabel,
@@ -750,18 +689,13 @@ export class BloodcellsCollab {
   }
 
   getActiveSheetPeers(sheet) {
-    if (!sheet || !this.peers.size) return [];
-    const out = [];
-    for (const p of this.peers.values()) {
-      if ((p.sheetId && p.sheetId === sheet.id) || (p.sheetName && p.sheetName === sheet.name)) {
-        out.push(p);
-      }
-    }
-    return out;
+    return Array.from(this.peers.values()).filter((p) => p.sheetId === sheet.id);
   }
 
   getUiSummary() {
     const list = Array.from(this.peers.values());
+    const labels = this.engine.sheetLabels();
+    const sheetOf = (p) => labels[this.engine.sheets.findIndex((s) => s.id === p.sheetId)] ?? "";
     const totalCount = this.roomId ? Math.max(this.relayPeerCount, list.length + 1) : 0;
     const avatarParts = [];
     const peerRows = [];
@@ -777,9 +711,9 @@ export class BloodcellsCollab {
         avatarParts.push(`${p.peerHex}\x1c${p.color}\x1c${p.name}\x1c${init}`);
       }
       for (const p of list) {
-        peerRows.push(`${p.peerHex}\x1c${p.color}\x1c${p.name}\x1c${p.sheetName ? `${p.sheetName}!` : ""}${p.selLabel || p.activeCell}`);
-        if (p.sheetName && p.sheetName !== this.engine.sheet?.name) {
-          tabDots.push(`${p.sheetName}\x1c${p.color}`);
+        peerRows.push(`${p.peerHex}\x1c${p.color}\x1c${p.name}\x1c${sheetOf(p) ? `${sheetOf(p)}!` : ""}${p.selLabel || p.activeCell}`);
+        if (sheetOf(p) && p.sheetId !== this.engine.sheet.id) {
+          tabDots.push(`${sheetOf(p)}\x1c${p.color}`);
         }
       }
       if (!avatarParts.length && this.status === "connected") {

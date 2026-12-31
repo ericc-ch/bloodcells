@@ -1,6 +1,5 @@
-// bc-net-shim.js — Minimal Web-API wrapper for Bloodcells E2EE multiplayer.
-// Modeled directly on anomalyco/bleed's `web/host/bd-net-shim.js`.
-// All framing, room capability derivation, compression, and color logic live in Blood WASM (`bc_sync`).
+// Thin wrapper around the browser APIs that live rooms need: WebSocket, BroadcastChannel and AES-GCM.
+// Everything else (room ids, framing, compression) is in Blood, see bloodcells/sync.blood.
 
 function copyU8(src) {
   if (src instanceof Uint8Array) return new Uint8Array(src);

@@ -1,23 +1,45 @@
-// High-level End-to-End & Stress Test Suite for Bloodcells (real headless Chromium via playwright-core).
-// Zero unit tests — every assertion drives the live app through real browser clicks, keystrokes,
-// pointer drags on the HTML5 <canvas> grid, file uploads, clipboard events, WASM blood-web v4 patches,
-// the Web Worker sandbox, all 3 grid renderers (canvas / blood-bwc2 / dom), and the BCS1 sync-ready op log.
+// Drives the built app in Chromium. Run `bun run build` first, then `bun run test`.
+// Starts its own server; set E2E_URL to test one that is already running. E2E_ONLY is a pattern for test names,
+// and with a different E2E_PORT each, several parts of the suite can run at the same time.
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import WebSocket from "ws";
+import { OP_TYPES, decodeOpsBinary, encodeOpsBinary } from "../src/sync-log.js";
 
-const BASE_URL = process.env.E2E_URL || "http://127.0.0.1:3000/";
-const CHROME_PATH =
-  process.env.CHROME_PATH ||
-  "/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell";
+const PORT = Number(process.env.E2E_PORT) || 3217;
+const BASE_URL = process.env.E2E_URL || `http://127.0.0.1:${PORT}/`;
+const servers = new Map(); // port -> process
+
+async function startServer(port) {
+  servers.set(
+    port,
+    spawn("node", [path.resolve(import.meta.dirname, "../server.ts")], {
+      env: { ...process.env, NODE_ENV: "production", PORT: String(port) },
+      stdio: ["ignore", "ignore", "inherit"],
+    }),
+  );
+  for (let i = 0; i < 100; i++) {
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`).catch(() => null);
+    if (res?.ok) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`The server on port ${port} did not start`);
+}
+
+function stopServer(port) {
+  servers.get(port)?.kill("SIGTERM");
+  servers.delete(port);
+}
 
 const results = [];
 
 async function runCase(name, fn) {
+  if (!new RegExp(process.env.E2E_ONLY || "").test(name)) return;
   const t0 = performance.now();
   try {
     await fn();
@@ -93,10 +115,23 @@ async function switchRenderer(page, mode) {
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 }
 
-async function openFreshPage(browser) {
+async function waitNameBox(page, expected) {
+  await page.waitForFunction((exp) => document.querySelector(".bc-name-box")?.textContent === exp, expected, { timeout: 5000 });
+}
+
+function launchBrowser() {
+  return chromium.launch({
+    channel: "chromium", // the full browser, not the cut-down headless one
+    args: ["--no-sandbox"],
+    env: { ...process.env, WAYLAND_DISPLAY: undefined }, // headless Chromium fails on a Wayland desktop otherwise
+  });
+}
+
+async function openFreshPage(browser, { url = BASE_URL, ...options } = {}) {
   const context = await browser.newContext({
     viewport: { width: 1280, height: 800 },
     acceptDownloads: true,
+    ...options,
   });
   const page = await context.newPage();
   const consoleErrors = [];
@@ -106,24 +141,82 @@ async function openFreshPage(browser) {
   });
   page.on("pageerror", (e) => pageErrors.push(e.message));
 
-  await page.goto(BASE_URL, { waitUntil: "domcontentloaded" });
+  await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.waitForSelector('#app[data-bw-hydrated="1"]', { timeout: 10000 });
   await page.waitForSelector('#bc-grid-canvas[data-renderer="canvas"]', { timeout: 10000 });
   await page.waitForFunction(
-    () => window.__bloodcells?.getCellDisplayText?.("E2") === "$5,184.00",
+    () => window.__bloodcells?.getCellDisplayText?.("E2")?.startsWith("$"),
     null,
     { timeout: 10000 },
   );
   return { context, page, consoleErrors, pageErrors };
 }
 
+async function waitConnected(page) {
+  await page.waitForFunction(() => window.__bloodcells.collab.status === "connected", null, { timeout: 30000 });
+}
+
+/** Opens a room with several people in it. */
+async function openRoom(browser, url, people) {
+  const first = await openFreshPage(browser, { url });
+  const link = await first.page.evaluate(() => window.__bloodcells.collab.startNewRoom());
+  await waitConnected(first.page);
+  const opened = [first];
+  while (opened.length < people) {
+    const next = await openFreshPage(browser, { url: link });
+    await waitConnected(next.page);
+    opened.push(next);
+  }
+  return {
+    link,
+    pages: opened.map((o) => o.page),
+    get errors() {
+      return opened.flatMap((o) => [...o.consoleErrors, ...o.pageErrors]);
+    },
+    close: () => Promise.all(opened.map((o) => o.context.close())),
+  };
+}
+
+/** Everything people in a room share, as text that can be compared. */
+function workbookState(page) {
+  return page.evaluate(() => {
+    const byKey = (map) => Array.from(map).sort(([x], [y]) => (x < y ? -1 : 1));
+    const eng = window.__bloodcells;
+    return JSON.stringify(
+      [
+        eng.docName,
+        eng.sheets.map((s) => ({
+          id: s.id,
+          name: s.name,
+          virtualRows: s.virtualRows,
+          cells: byKey(s.cells),
+          formats: byKey(s.formats),
+          styles: byKey(s.styles),
+        })),
+      ],
+      (key, val) => (val && typeof val === "object" && !Array.isArray(val) ? Object.fromEntries(byKey(new Map(Object.entries(val)))) : val),
+    );
+  });
+}
+
+async function waitConverged(pages, what) {
+  const deadline = Date.now() + 20000;
+  let last;
+  do {
+    await new Promise((r) => setTimeout(r, 250));
+    for (const p of pages) await waitConnected(p);
+    const states = await Promise.all(pages.map(workbookState));
+    // Twice the same, because the state before a change also looks converged.
+    if (new Set(states).size === 1 && last === states[0]) return;
+    last = states[0];
+  } while (Date.now() < deadline);
+  assert.fail(`People in the room see different workbooks: ${what}`);
+}
+
 async function main() {
   console.log(`\nBloodcells Real-Browser E2E & Stress Suite -> ${BASE_URL}\n`);
-  const browser = await chromium.launch({
-    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
-    headless: true,
-    args: ["--no-sandbox", "--disable-setuid-sandbox"],
-  });
+  if (!process.env.E2E_URL) await startServer(PORT);
+  const browser = await launchBrowser();
 
   try {
     // 1. WASM Boot, Zero React, Canvas Default & Live Dependency Highlights
@@ -737,15 +830,15 @@ async function main() {
         await page.keyboard.press("Enter");
         await page.fill(".bc-cell-editor", "Northstar Labs");
         await page.press(".bc-cell-editor", "Enter");
-        assert.equal(await page.textContent(".bc-name-box"), "A14");
+        await waitNameBox(page, "A14");
 
         for (let i = 0; i < 12; i++) await page.keyboard.press("ArrowDown");
-        assert.equal(await page.textContent(".bc-name-box"), "A26");
+        await waitNameBox(page, "A26");
 
         await page.keyboard.press("Enter");
         await page.fill(".bc-cell-editor", "Row 26 val");
         await page.press(".bc-cell-editor", "Enter");
-        assert.equal(await page.textContent(".bc-name-box"), "A27");
+        await waitNameBox(page, "A27");
         assert.equal(await cellText(page, "A26"), "Row 26 val");
 
         await page.evaluate(() => {
@@ -825,7 +918,8 @@ async function main() {
           for (let r = 2; r <= 5000; r++) sh.cells.set(`A${r}`, `cell("A${r - 1}") + 1`);
           for (let r = 1; r <= 15000; r++) sh.cells.set(`B${r}`, `cell("A${((r - 1) % 5000) + 1}") * 2 + 1`);
           sh.cells.set("C1", `sum(range("B1:B15000"))`);
-          eng.markFullDirty(sh);
+          sh.wasmSynced = false;
+          sh.workerSyncedGen = 0;
 
           const t0 = performance.now();
           await eng.recalc(sh);
@@ -914,7 +1008,8 @@ async function main() {
           for (let r = 1; r <= 12000; r++) sh.cells.set(`B${r}`, `cell("A${((r - 1) % 3000) + 1}") * 2`);
           sh.cells.set("C1", `sum(range("B1:B12000"))`);
           sh.cells.set("D1", `(() => "js-ok")()`);
-          eng.markFullDirty(sh);
+          sh.wasmSynced = false;
+          sh.workerSyncedGen = 0;
 
           const t0 = performance.now();
           await eng.recalc(sh);
@@ -1000,7 +1095,8 @@ async function main() {
             sh.cells.set(`D${r}`, r === 1 ? `cell("C1")` : `cell("C${r}") - cell("A${r}")`);
           }
           sh.cells.set(`B${ROWS + 1}`, `range("B1:B${ROWS}").reduce((a, b) => a + b, 0)`);
-          eng.markFullDirty(sh);
+          sh.wasmSynced = false;
+          sh.workerSyncedGen = 0;
 
           const t0 = performance.now();
           await eng.recalc(sh);
@@ -1186,92 +1282,50 @@ async function main() {
       }
     });
 
-    // 18. Sync-Ready Op Log: commitOp -> subscribeOps -> BCS1 Binary Codec -> LWW & Snapshot Convergence
-    await runCase("18. Sync-ready op log: BCS1 binary round-trip, LWW conflict resolution & snapshot sync", async () => {
+    // 18. Versioned operations: wire format, conflicts and snapshots
+    await runCase("18. Operations: binary round-trip, newest version wins per cell, snapshot restore", async () => {
       const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
+      const edit = (clock, cells) => ({
+        clientId: "peer",
+        clock,
+        sheetId: 1,
+        type: OP_TYPES.EDIT_CELLS,
+        payload: { cells, formats: [], styles: [], rowCount: 0 },
+      });
+      const applyRemote = async (op) => {
+        const [decoded] = decodeOpsBinary(encodeOpsBinary([op]));
+        assert.deepEqual(decoded, op);
+        return page.evaluate((o) => window.__bloodcells.applyRemoteOps([o]), decoded);
+      };
+      const raw = (k) => page.evaluate((key) => window.__bloodcells.sheets[0].cells.get(key), k);
       try {
-        const res = await page.evaluate(async () => {
-          const { OP_TYPES, encodeOpsBinary, decodeOpsBinary } = await import("/sync-log.js");
+        const op = await page.evaluate(() => {
           const eng = window.__bloodcells;
-          await eng.whenIdle();
-
-          const captured = [];
-          const unsub = eng.subscribeOps((op) => captured.push(op));
-
-          // Local edit emits op to subscriber
+          let captured;
+          const unsubscribe = eng.subscribeOps((o) => (captured = o));
           eng.setCellValue("B2", "75");
-          await eng.whenIdle();
-          unsub();
+          unsubscribe();
+          return captured;
+        });
+        assert.deepEqual(op.payload.cells, [["B2", "75"]]);
 
-          // BCS1 binary wire round-trip
-          const wire = encodeOpsBinary(captured);
-          const magic = String.fromCharCode(wire[0], wire[1], wire[2], wire[3]);
-          const decoded = decodeOpsBinary(wire);
+        // An older change to B2 loses, but the same message still changes B3.
+        assert.equal(await applyRemote(edit(0, [["B2", "9999"]])), 0);
+        assert.equal(await raw("B2"), "75");
+        assert.equal(await applyRemote(edit(op.clock + 10, [["B2", "100"]])), 1);
+        assert.equal(await applyRemote(edit(op.clock + 5, [["B2", "1"], ["B3", "7"]])), 1);
+        assert.equal(await raw("B2"), "100");
+        assert.equal(await raw("B3"), "7");
+        await waitCellText(page, "E2", "$10,800.00");
 
-          // Remote stale op (clock 0) MUST be rejected by LWW
-          const localClock = eng.getSyncLog().clock;
-          const staleAccepted = eng.applyRemoteOp({
-            clientId: "peer-stale",
-            clock: 0,
-            sheetId: eng.sheet.id,
-            sheetName: eng.sheet.name,
-            type: OP_TYPES.SET_CELL,
-            payload: { cell: "B2", value: "9999" },
-          });
-          await eng.whenIdle();
-          const afterStale = eng.sheet.cells.get("B2");
-
-          // Remote newer op (clock + 10) MUST win and trigger recalc
-          const newerAccepted = eng.applyRemoteOp({
-            clientId: "peer-new",
-            clock: localClock + 10,
-            sheetId: eng.sheet.id,
-            sheetName: eng.sheet.name,
-            type: OP_TYPES.SET_CELL,
-            payload: { cell: "B2", value: "100" },
-          });
-          await eng.whenIdle();
-          const afterNewer = eng.sheet.cells.get("B2");
-          const e2AfterNewer = eng.getCellDisplayText("E2");
-
-          // Snapshot export -> local mutate -> snapshot import converges cleanly
+        await page.evaluate(() => {
+          const eng = window.__bloodcells;
           const snap = eng.exportSnapshot();
           eng.setCellValue("B2", "1");
-          await eng.whenIdle();
-          eng.importSnapshot(snap);
-          await eng.whenIdle();
-          const afterRestore = eng.sheet.cells.get("B2");
-          const e2AfterRestore = eng.getCellDisplayText("E2");
-
-          return {
-            capturedLen: captured.length,
-            magic,
-            decodedCount: decoded.length,
-            decodedCell: decoded[0]?.payload?.cell,
-            decodedVal: decoded[0]?.payload?.value,
-            staleAccepted,
-            afterStale,
-            newerAccepted,
-            afterNewer,
-            e2AfterNewer,
-            afterRestore,
-            e2AfterRestore,
-          };
+          eng.importSnapshot(JSON.parse(JSON.stringify(snap)));
         });
-
-        assert.ok(res.capturedLen >= 1);
-        assert.equal(res.magic, "BCS1");
-        assert.equal(res.decodedCount, res.capturedLen);
-        assert.equal(res.decodedCell, "B2");
-        assert.equal(res.decodedVal, "75");
-        assert.equal(res.staleAccepted, false, "Stale remote op must lose LWW conflict");
-        assert.equal(res.afterStale, "75");
-        assert.equal(res.newerAccepted, true, "Newer remote op must win LWW conflict");
-        assert.equal(res.afterNewer, "100");
-        assert.equal(res.e2AfterNewer, "$10,800.00");
-        assert.equal(res.afterRestore, "100");
-        assert.equal(res.e2AfterRestore, "$10,800.00");
-
+        assert.equal(await raw("B2"), "100");
+        await waitCellText(page, "E2", "$10,800.00");
         assert.deepEqual(consoleErrors, []);
         assert.deepEqual(pageErrors, []);
       } finally {
@@ -1620,8 +1674,201 @@ async function main() {
         await b.context.close();
       }
     });
+
+    await runCase("23. Rooms: every kind of change reaches the others, and undo only takes back your own", async () => {
+      const room = await openRoom(browser, BASE_URL, 2);
+      const [a, b] = room.pages;
+      try {
+        // What each step changes used to stay on one side.
+        const steps = {
+          "bold from the context menu": async () => {
+            await clickCell(a, "A3");
+            await clickCell(a, "A3", { button: "right" });
+            await a.click('[data-ctx-action="bold"]');
+          },
+          "format over a selection": () =>
+            a.evaluate(() => {
+              const eng = window.__bloodcells;
+              eng.sheet.selection = { start: "B2", end: "C5" };
+              eng.runAction("fmt-percent");
+              eng.sheet.selection = null;
+            }),
+          "sorted rows with their formats": () => b.evaluate(() => window.__bloodcells.runAction("sort-desc")),
+          undo: () => b.evaluate(() => window.__bloodcells.undo()),
+          "imported CSV": () =>
+            b.evaluate(() => {
+              const eng = window.__bloodcells;
+              eng.activeSheetIdx = 2;
+              eng.importCsvBytes(new TextEncoder().encode("city,people\nJakarta,10\nOslo,2"), "a,b.csv");
+            }),
+          "50,000-row sample": () =>
+            a.evaluate(() => {
+              window.__bloodcells.activeSheetIdx = 1;
+              window.__bloodcells.load50kSample();
+            }),
+          "error demo": () => a.evaluate(() => window.__bloodcells.runAction("mode-errors")),
+          "sheets added by both at once": () =>
+            Promise.all([a, b].map((p) => p.evaluate(() => window.__bloodcells.runAction("add-sheet")))),
+          "duplicated, moved, renamed and deleted sheets": () =>
+            a.evaluate(() => {
+              const eng = window.__bloodcells;
+              eng.duplicateSheet(0);
+              eng.moveSheet(1, 1);
+              eng.deleteSheet(0);
+            }),
+        };
+        for (const [name, step] of Object.entries(steps)) {
+          const before = await workbookState(a);
+          await step();
+          await waitConverged(room.pages, name);
+          assert.notEqual(await workbookState(a), before, `${name} should change something`);
+        }
+        const names = await a.evaluate(() => window.__bloodcells.sheetLabels());
+        assert.equal(new Set(names).size, names.length, `Tab names must differ: ${names}`);
+        assert.ok(names.every((n) => !n.includes(",")), `Tab names must not contain commas: ${names}`);
+
+        await a.evaluate(() => window.__bloodcells.collab.leaveRoom());
+        await b.waitForFunction(() => window.__bloodcells.collab.peers.size === 0, null, { timeout: 5000 });
+        assert.deepEqual(room.errors, []);
+      } finally {
+        await room.close();
+      }
+    });
+
+    await runCase("24. Rooms: edits made while the relay restarts are not lost, and a late joiner sees them", async () => {
+      const port = PORT + 1;
+      const url = `http://127.0.0.1:${port}/`;
+      await startServer(port);
+      const room = await openRoom(browser, url, 3);
+      const [a, b, c] = room.pages;
+      try {
+        stopServer(port);
+        for (const p of room.pages) {
+          await p.waitForFunction(() => window.__bloodcells.collab.status !== "connected", null, { timeout: 10000 });
+        }
+        const set = (p, k, v) => p.evaluate(([key, val]) => window.__bloodcells.setCellValue(key, val), [k, v]);
+        await set(a, "A2", "from A");
+        await set(b, "A3", "from B");
+        await set(c, "A4", "from C");
+        await set(a, "A5", "clash A");
+        await set(b, "A5", "clash B");
+        await c.evaluate(() => window.__bloodcells.runAction("add-sheet"));
+        await startServer(port);
+        await waitConverged(room.pages, "after the restart");
+
+        const late = await openFreshPage(browser, { url: room.link });
+        room.pages.push(late.page);
+        await waitConverged(room.pages, "late joiner");
+        const seen = await late.page.evaluate(() => ["A2", "A3", "A4"].map((k) => window.__bloodcells.sheets[0].cells.get(k)));
+        assert.deepEqual(seen, ["from A", "from B", "from C"]);
+        await late.context.close();
+        assert.deepEqual(late.pageErrors, []);
+      } finally {
+        await room.close();
+        stopServer(port);
+      }
+    });
+
+    await runCase("25. Rooms: a workbook from before joining stays private", async () => {
+      const room = await openRoom(browser, BASE_URL, 1);
+      const other = await openFreshPage(browser);
+      try {
+        await other.page.evaluate(() => window.__bloodcells.setCellValue("A2", "private"));
+        await other.page.evaluate((hash) => (location.hash = hash), new URL(room.link).hash);
+        await waitConnected(other.page);
+        await room.pages[0].evaluate(() => window.__bloodcells.setCellValue("A3", "shared"));
+        await waitConverged([room.pages[0], other.page], "after joining");
+        assert.equal(await cellText(room.pages[0], "A2"), "Northstar Labs");
+      } finally {
+        await other.context.close();
+        await room.close();
+      }
+    });
+
+    await runCase("26. Phone: nothing runs off the screen, and menus, sharing and editing work", async () => {
+      const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser, {
+        viewport: { width: 390, height: 844 },
+        isMobile: true,
+        hasTouch: true,
+      });
+      try {
+        const inside = async (selector) => {
+          for (const el of await page.locator(selector).all()) {
+            const box = await el.boundingBox();
+            assert.ok(box && box.x >= 0 && box.x + box.width <= 390, `${selector} is off the screen: ${JSON.stringify(box)}`);
+          }
+        };
+        await inside(".bc-menu-btn");
+        await inside(".bc-share-btn");
+        for (const menu of ["File", "Help"]) {
+          await page.tap(`.bc-menu-btn:has-text("${menu}")`);
+          await inside(".bc-menu-drop");
+          await page.tap(`.bc-menu-btn:has-text("${menu}")`);
+        }
+        await page.tap(".bc-share-btn");
+        await inside(".bc-modal");
+        await page.tap('.bc-modal button:has-text("Close")');
+        const b3 = await cellRect(page, "B3");
+        await page.touchscreen.tap(b3.x + b3.w / 2, b3.y + b3.h / 2);
+        await waitNameBox(page, "B3");
+        await page.fill("#bc-formula-input", "10");
+        await page.press("#bc-formula-input", "Enter");
+        await waitCellText(page, "B3", "10");
+        assert.equal(await page.evaluate(() => document.documentElement.scrollLeft + document.body.scrollLeft), 0);
+        assert.deepEqual(consoleErrors, []);
+        assert.deepEqual(pageErrors, []);
+      } finally {
+        await context.close();
+      }
+    });
+
+    await runCase("28. Formulas that read text, and pasted blank cells", async () => {
+      const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
+      try {
+        const evaluate = (cells) =>
+          page.evaluate(async (entries) => {
+            const eng = window.__bloodcells;
+            eng.editCells(eng.sheet, { cells: entries });
+            await eng.whenIdle();
+            return ["B1", "B2", "B3"].map((k) => eng.getCellDisplayText(k));
+          }, cells);
+        await page.evaluate(() => window.__bloodcells.runAction("add-sheet"));
+        const formulas = [["B1", 'cell("A1")'], ["B2", 'cell("A1") + " x"'], ["B3", 'cell("Z9") + 5']];
+        assert.deepEqual(await evaluate([["A1", "Jakarta"], ...formulas]), ["Jakarta", "Jakarta x", "5"]);
+        assert.deepEqual(await evaluate([["A1", "3"]]), ["3", "3 x", "5"]);
+        assert.deepEqual(await evaluate([["A1", "Oslo"]]), ["Oslo", "Oslo x", "5"]);
+        assert.deepEqual(await evaluate([["A5", "1"]]), ["Oslo", "Oslo x", "5"]);
+
+        const pasted = await page.evaluate(() => {
+          const eng = window.__bloodcells;
+          eng.sheet.activeCell = "D1";
+          eng.pasteText('one\t"two\nlines"\n\t\nthree\ta,b\n');
+          return ["D1", "E1", "D2", "D3", "E3", "D4"].map((k) => eng.sheet.cells.get(k) ?? "");
+        });
+        assert.deepEqual(pasted, ["one", "two\nlines", "", "three", "a,b", ""]);
+        assert.deepEqual(consoleErrors, []);
+        assert.deepEqual(pageErrors, []);
+      } finally {
+        await context.close();
+      }
+    });
+
+    await runCase("27. The canvas follows the window size", async () => {
+      const { context, page } = await openFreshPage(browser);
+      try {
+        await page.setViewportSize({ width: 900, height: 600 });
+        await page.waitForFunction(
+          () => document.getElementById("bc-grid-canvas").clientWidth === document.getElementById("bc-scroller").clientWidth,
+          null,
+          { timeout: 3000 },
+        );
+      } finally {
+        await context.close();
+      }
+    });
   } finally {
     await browser.close();
+    for (const port of [...servers.keys()]) stopServer(port);
   }
 
   const passed = results.filter((r) => r.ok).length;

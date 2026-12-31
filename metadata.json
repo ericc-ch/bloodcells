@@ -1,6 +1,0 @@
-{
-  "name": "Bloodcells",
-  "description": "A sparse, JavaScript-formula spreadsheet built with Blood 0.0.26, blood-web v4 WebAssembly, and zero React.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

@@ -1,5 +1,35 @@
 @import "tailwindcss";
 
+/* Latin only. Other scripts use the system font. */
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-wght-normal.woff2") format("woff2");
+  font-weight: 200 800;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2190-2193, U+2212, U+2215;
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("@fontsource-variable/plus-jakarta-sans/files/plus-jakarta-sans-latin-ext-wght-normal.woff2") format("woff2");
+  font-weight: 200 800;
+  font-display: swap;
+  unicode-range: U+0100-0130, U+0132-0151, U+0154-02BA, U+02BD-02C5, U+02C7-02CC, U+1E00-1E9F, U+1EF2-1EFF, U+20A0-20AB, U+20AD-20C0;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2190-2193, U+2212, U+2215;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-ext-wght-normal.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range: U+0100-0130, U+0132-0151, U+0154-02BA, U+02BD-02C5, U+02C7-02CC, U+1E00-1E9F, U+1EF2-1EFF, U+20A0-20AB, U+20AD-20C0;
+}
+
 :root {
   --bc-bg: #fcfcfc;
   --bc-surface: #f2f2f2;
@@ -51,8 +81,9 @@ body {
 .bc-app {
   display: flex;
   flex-direction: column;
-  height: 100vh;
-  width: 100vw;
+  height: 100dvh;
+  width: 100%;
+  overflow: hidden;
   background: var(--bc-bg);
   position: relative;
 }
@@ -837,6 +868,7 @@ body {
   background: var(--bc-ink);
   border: 1px solid var(--bc-bg);
   cursor: crosshair;
+  touch-action: none; /* a finger on the knob fills, it does not scroll */
   z-index: 12;
 }
 
@@ -1351,3 +1383,101 @@ body {
   background: var(--bc-err-bg);
 }
 
+/* ── Phones ───────────────────────────────────────────────────────────────── */
+@media (max-width: 760px) {
+  .bc-header {
+    position: relative;
+    padding: 0 4px 0 12px;
+  }
+
+  .bc-header__left {
+    gap: 6px;
+  }
+
+  .bc-header__right {
+    gap: 6px;
+  }
+
+  .bc-brand__slash,
+  .bc-brand__doc,
+  .bc-row-meta,
+  .bc-formula-meta,
+  .bc-lang-badge {
+    display: none;
+  }
+
+  /* Menus open below the header across the whole screen, so none of them runs off the side. */
+  .bc-menu-wrap {
+    position: static;
+  }
+
+  .bc-menu-btn {
+    padding: 9px 7px;
+  }
+
+  .bc-menu-drop {
+    left: 8px;
+    right: 8px;
+  }
+
+  .bc-menu-item {
+    padding: 11px 12px;
+  }
+
+  .bc-toolbar,
+  .bc-tabs {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .bc-toolbar {
+    height: 44px;
+    min-height: 44px;
+  }
+
+  .bc-toolbar > *,
+  .bc-tabs > * {
+    flex-shrink: 0;
+  }
+
+  .bc-tb-btn,
+  .bc-tb-action {
+    height: 34px;
+    min-width: 34px;
+    white-space: nowrap;
+  }
+
+  .bc-name-box {
+    padding: 0 12px;
+  }
+
+  .bc-tabbar {
+    flex-direction: column;
+    align-items: stretch;
+    height: auto;
+    padding: 0 0 env(safe-area-inset-bottom);
+  }
+
+  .bc-tabs {
+    height: 40px;
+  }
+
+  .bc-status {
+    order: -1;
+    padding: 5px 12px;
+    border-bottom: 1px solid var(--bc-grid);
+    overflow: hidden;
+  }
+
+  .bc-modal__actions {
+    flex-wrap: wrap;
+  }
+
+  /* iOS zooms the page when a smaller field gets the focus. */
+  .bc-formula-input,
+  .bc-cell-editor,
+  .bc-share-input,
+  .bc-tab-rename-input {
+    font-size: 16px;
+  }
+}

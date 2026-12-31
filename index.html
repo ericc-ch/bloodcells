@@ -4,33 +4,21 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Bloodcells</title>
-    <meta
-      name="description"
-      content="Bloodcells — a sparse, JavaScript-formula spreadsheet built on Blood WebAssembly and blood-web v4 with zero React."
-    />
+    <meta name="description" content="A spreadsheet with JavaScript formulas and encrypted live rooms, built on Blood WebAssembly." />
+    <meta name="theme-color" content="#fcfcfc" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="canonical" href="https://bloodcells.ericc.ch/" />
     <meta property="og:title" content="Bloodcells" />
-    <meta
-      property="og:description"
-      content="A sparse, JavaScript-formula spreadsheet built on Blood WebAssembly and blood-web v4 with zero React."
-    />
+    <meta property="og:description" content="A spreadsheet with JavaScript formulas and encrypted live rooms, built on Blood WebAssembly." />
     <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://bloodcells.ericc.ch/" />
+    <meta property="og:image" content="https://bloodcells.ericc.ch/preview.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
   </head>
   <body>
-    <div
-      id="app"
-      data-bw-island="bloodcells"
-      data-bw-src="/bloodcells.wasm"
-      data-bw-feat="net"
-    ></div>
+    <div id="app" data-bw-island="bloodcells" data-bw-feat="net"></div>
     <script type="module" src="/src/main.ts"></script>
-    <script type="module" src="/bloodcells-engine.js"></script>
-    <script type="module" src="/vendor/blood-boot-prod.min.js"></script>
   </body>
 </html>

@@ -1,13 +1,12 @@
 *
 !package.json
-!package-lock.json
+!bun.lock
 !index.html
 !vite.config.ts
-!tsconfig.json
 !server.ts
 !src
 !public
 !bloodcells
+src/bloodcells.wasm
 bloodcells/target
 bloodcells/.blood
-public/bloodcells.wasm

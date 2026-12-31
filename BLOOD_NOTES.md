@@ -40,20 +40,20 @@ Upstream compiler, runtime, and framework notes observed while targeting **`anom
 
 ## Remaining Notes: `anomalyco/blood-web` (`ed3ea2a`)
 
-### 1. `blood-boot*.min.js` encapsulates `WebAssembly.Instance` and hides sibling `@export` symbols
-- A Blood package can export `bw_call`, `bc_calc`, and `bc_sync` in one `.wasm` binary via `ffi.symbols`, but `blood-boot-prod.min.js` keeps the instantiated `WebAssembly.Instance` private with no host API to invoke sibling exports or share linear memory. Hybrid apps must instantiate the `.wasm` a second time or bridge via `Cmds.canvas2d`.
+### 1. Sharing one WASM instance needs `blood-core.min.js`
+- `loadWasmInstance` and `mountIsland` from `blood-core.min.js` let a page use the exports next to `bw_call` in the same instance. Bloodcells does not do this yet: `blood-boot-prod.min.js` creates one instance for the UI and `src/engine.js` a second one for `bc_calc` and `bc_sync`.
 
-### 2. Still missing clipboard (`copy`/`cut`/`paste`) and drag-and-drop (`dragover`/`drop`) DOM events
-- `browser.blood` now covers `SCROLL` and `CONTEXT_MENU`, but clipboard TSV (`copy`/`cut`/`paste`) and drag-and-drop file import (`dragover`/`drop`) still require a thin JS adapter (`public/bloodcells-engine.js`).
+### 2. ([#119](https://github.com/anomalyco/blood-web/issues/119)) Still missing clipboard (`copy`/`cut`/`paste`) and drag-and-drop (`dragover`/`drop`) DOM events
+- `browser.blood` now covers `SCROLL` and `CONTEXT_MENU`, but clipboard TSV (`copy`/`cut`/`paste`) and drag-and-drop file import (`dragover`/`drop`) still require a thin JS adapter (`src/engine.js`).
 
 ### 3. WebCrypto (`crypto.subtle` AES-GCM) and WebRTC (`RTCPeerConnection`) not in `pkg/web`
-- While WebSocket (`socket.blood`) and `BroadcastChannel` (`browser_subs.blood`) have now landed in `blood-web`, browser-native AES-256-GCM (`crypto.subtle`) and WebRTC data channels still require a thin JS shim (`public/bc-net-shim.js`).
+- While WebSocket (`socket.blood`) and `BroadcastChannel` (`browser_subs.blood`) have now landed in `blood-web`, browser-native AES-256-GCM (`crypto.subtle`) and WebRTC data channels still require a thin JS shim (`src/net-shim.js`).
 
-### 4. `web.Canvas2d` (`BWC2`) lacks `fill_text` `maxWidth`, `measureText`, and cross-frame interning
+### 4. ([#121](https://github.com/anomalyco/blood-web/issues/121)) `web.Canvas2d` (`BWC2`) lacks `fill_text` `maxWidth`, `measureText`, and cross-frame interning
 - `Canvas2d.fill_text(text: str, x: f32, y: f32)` still has no `maxWidth` argument or `measureText` feedback, and emits full viewport frames without scroll-blit or cross-frame string/font interning.
 
 ### 5. No canvas accessibility projection or built-in ARIA widget patterns in `pkg/web`
 - `pkg/web` provides DOM ARIA primitives (`Attrs.role`, `label`, `tab`, `decorative`, `inert`, `View.aria`, `Cmds.focus`), but `web.Canvas2d` has no screen-reader accessibility mirror or roving-tabindex / virtualized `grid` helper.
 
 ### 6. No Vite/bundler plugin for `.blood` → `.wasm` and standalone JS copy
-- Non-Blood servers (e.g. Vite/Express) still precompile `.blood` → `.wasm` via `blood build` (or Docker stage 1) and copy `blood-boot-prod.min.js` + lazy chunks (`blood-net.min.js`, `blood-motion.min.js`, `blood-host.min.js`) into `public/vendor/`.
+- Non-Blood servers (e.g. Vite/Express) still precompile `.blood` → `.wasm` via `blood build` (or Docker stage 1) and copy `blood-boot-prod.min.js` + lazy chunks (`blood-net.min.js`, `blood-motion.min.js`, `blood-host.min.js`) into `src/vendor/blood-web/`.

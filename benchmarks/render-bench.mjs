@@ -111,13 +111,10 @@ async function benchMode(page, mode) {
 }
 
 async function main() {
-  const CHROME_PATH =
-    process.env.CHROME_PATH ||
-    "/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell";
   const browser = await chromium.launch({
-    executablePath: fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined,
-    headless: true,
-    args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    channel: "chromium",
+    args: ["--no-sandbox"],
+    env: { ...process.env, WAYLAND_DISPLAY: undefined }, // headless Chromium fails on a Wayland desktop otherwise
   });
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const errors = [];

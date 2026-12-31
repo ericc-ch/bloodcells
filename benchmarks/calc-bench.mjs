@@ -22,7 +22,7 @@ import { performance } from "node:perf_hooks";
 import { HyperFormula } from "hyperformula";
 import * as ironcalc from "@ironcalc/wasm";
 
-const WASM_PATH = path.resolve("public/bloodcells.wasm");
+const WASM_PATH = path.resolve("src/bloodcells.wasm");
 const IRONCALC_WASM_PATH = path.resolve("node_modules/@ironcalc/wasm/wasm_bg.wasm");
 const OUT_JSON = path.resolve("benchmarks/calc-results.json");
 const TIMEOUT_MS = 20000;

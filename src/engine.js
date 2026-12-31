@@ -1,10 +1,13 @@
-// Bloodcells Sparse JS-Formula DAG Engine & Virtualized Grid
-// Pure ES module — zero React, zero frameworks. Paired with the Blood 0.0.26 blood-web v4 WASM shell.
-// Communicates bidirectionally via window.__bw_caps.canvas2d (WASM -> JS) and #bc-sync-input (JS -> WASM).
-// Supports 3 renderers: "canvas" (default DPR-scaled Canvas2D), "blood-bwc2" (Blood web.Canvas2d BWC2 v1), "dom" (keyed DOM).
-// All workbook mutations route through commitOp() -> sync-log.js for drop-in future blood-web pkg/sync integration.
-import { createSyncLog, OP_TYPES } from "./sync-log.js";
-import { BloodcellsCollab, parseRoomHash, parseSnapshotHash } from "./bc-collab.js";
+// The spreadsheet itself: sheets, formulas, grid drawing, input and undo.
+// Blood draws everything around the grid. It calls into this file through window.__bw_caps.canvas2d, and
+// this file sends it state through the hidden inputs #bc-sync-input and #bc-grid-sync-input.
+// The grid has three renderers: "canvas" (default), "blood-bwc2" (Blood's web.Canvas2d) and "dom" (keyed DOM).
+// Cells change only through editCells() and sheets only through the functions next to it, because those
+// also record undo history and tell the other people in a room.
+import { BloodcellsCollab, parseRoomHash, parseSnapshotHash } from "./collab.js";
+import wasmUrl from "./bloodcells.wasm?url";
+import formulaWorkerCode from "./formula-worker.js?raw";
+import { ORDER_KEY, DOC_KEY, OP_TYPES, createSyncLog } from "./sync-log.js";
 
 const COLS = 12; // A..L
 const COL_LETTERS = Array.from({ length: COLS }, (_, i) => String.fromCharCode(65 + i));
@@ -119,11 +122,14 @@ function fmtPercent(v, decimals = 1, signed = false) {
   return (signed && v > 0 ? "+" : "") + pct + "%";
 }
 
-let _nextSheetId = 1;
+/** Random, so that two people who add a sheet at the same moment get different ids. */
+function newSheetId() {
+  return crypto.getRandomValues(new Uint32Array(1))[0];
+}
 
 function createSheetRuntimeFields() {
   return {
-    id: _nextSheetId++,
+    id: newSheetId(),
     dirtyKeys: new Set(),
     wasmHandle: 0n,
     wasmSynced: false,
@@ -300,33 +306,72 @@ function createEmptySheet(name = "Raw_Import") {
   };
 }
 
-function parseDelimited(text) {
-  const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter((l) => l.length > 0);
-  if (!lines.length) return [];
-  const delim = lines[0].includes("\t") && !lines[0].includes(",") ? "\t" : ",";
-  return lines.map((line) => {
-    const out = [];
-    let cur = "";
-    let inQ = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (inQ) {
-        if (ch === '"' && line[i + 1] === '"') {
-          cur += '"';
-          i++;
-        } else if (ch === '"') {
-          inQ = false;
-        } else cur += ch;
-      } else if (ch === '"') {
-        inQ = true;
-      } else if (ch === delim) {
-        out.push(cur);
-        cur = "";
-      } else cur += ch;
-    }
-    out.push(cur);
-    return out;
+/** The workbook everybody starts with. Its ids are fixed, because it is the same for everybody. */
+function createTemplateSheets() {
+  const sheets = [createQ4Sheet(), createCohortsSheet(), createEmptySheet("Raw_Import")];
+  sheets.forEach((sh, i) => {
+    sh.id = i + 1;
   });
+  return sheets;
+}
+
+const TEMPLATE_DOC_NAME = "q4_saas_metrics.csv";
+const SNAPSHOT_VERSION = 3;
+
+/** A sheet as it travels in snapshots and to other people. The inverse is sheetFromJson. */
+function sheetToJson(sh) {
+  return {
+    id: sh.id,
+    name: sh.name,
+    rowCount: sh.rowCount,
+    virtualRows: sh.virtualRows,
+    totalRow: sh.totalRow,
+    activeCell: sh.activeCell,
+    showImportCard: sh.showImportCard,
+    cells: Array.from(sh.cells),
+    formats: Array.from(sh.formats),
+    styles: Array.from(sh.styles),
+    revertedBackup: sh.revertedBackup ? Array.from(sh.revertedBackup) : null,
+  };
+}
+
+function sheetFromJson(json) {
+  return {
+    ...createEmptySheet(json.name),
+    ...json,
+    virtualGen: json.virtualRows > 0 ? makeSample50kRow : null,
+    cells: new Map(json.cells),
+    formats: new Map(json.formats),
+    styles: new Map(json.styles),
+    revertedBackup: json.revertedBackup ? new Map(json.revertedBackup) : null,
+  };
+}
+
+/** Splits CSV or TSV text into rows. Fields in double quotes can contain separators and line breaks. */
+function parseDelimited(text) {
+  const delim = text.includes("\t") ? "\t" : ",";
+  const rows = [[""]];
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const row = rows[rows.length - 1];
+    if (quoted) {
+      if (ch !== '"') row[row.length - 1] += ch;
+      else if (text[i + 1] === '"') row[row.length - 1] += text[++i];
+      else quoted = false;
+    } else if (ch === '"' && row[row.length - 1] === "") quoted = true;
+    else if (ch === delim) row.push("");
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      if (i + 1 < text.length) rows.push([""]);
+    } else row[row.length - 1] += ch;
+  }
+  return rows;
+}
+
+/** Quotes a field the way spreadsheets do on the clipboard. */
+function tsvEscape(v) {
+  return /[\t\n\r]/.test(v) || v.startsWith('"') ? `"${v.replace(/"/g, '""')}"` : v;
 }
 
 function csvEscape(v) {
@@ -671,11 +716,25 @@ class BloodCalcBridge {
   }
 }
 
+const MAX_UNDO = 80;
+
+/** Turns recorded changes, [key, before, after], back into an edit with one of the two sides. */
+function pickChanges(changes, side) {
+  const pick = ([k, before, after]) => [k, side === "before" ? before : after];
+  return {
+    cells: changes.cells.map(pick),
+    formats: changes.formats.map(pick),
+    styles: changes.styles.map(pick),
+    rowCount: 0,
+  };
+}
+
 class BloodcellsEngine {
   constructor() {
     this.host = null;
-    this.docName = "q4_saas_metrics.csv";
-    this.sheets = [createQ4Sheet(), createCohortsSheet(), createEmptySheet("Raw_Import")];
+    this.docName = TEMPLATE_DOC_NAME;
+    this.sheets = createTemplateSheets();
+    this.sheetOrder = this.sheets.map((s) => s.id);
     this.activeSheetIdx = 0;
     this.undoStack = [];
     this.redoStack = [];
@@ -706,15 +765,11 @@ class BloodcellsEngine {
     this.lastScrollLeft = 0;
     this.visibleStartRow = 1;
     this.visibleRowsCount = 26;
-    this.rowOrderCache = null;
-    this.syncSeq = 0;
     this.syncLog = createSyncLog();
-    this._applyingRemote = false;
     this.collab = new BloodcellsCollab(this);
     this.worker = null;
     this.sandboxFrame = null;
     this.sandboxGen = 0;
-    this.workerCodePromise = null;
     this.workerReady = false;
     this.workerReadyPromise = Promise.resolve();
     this.workerSeq = 0;
@@ -722,7 +777,7 @@ class BloodcellsEngine {
     this.pendingRecalc = Promise.resolve();
     this.calcBridge = null;
     this.calcWasmReady = false;
-    this.calcBridgePromise = BloodCalcBridge.init("/bloodcells.wasm")
+    this.calcBridgePromise = BloodCalcBridge.init(wasmUrl)
       .then((bridge) => {
         this.calcBridge = bridge;
         this.calcWasmReady = true;
@@ -740,6 +795,8 @@ class BloodcellsEngine {
     window.addEventListener("hashchange", () => this.bootFromLocationHash());
     this.initWorker();
     this.initHiddenFileInput();
+    // Text drawn before its font arrived has to be drawn again.
+    document.fonts.addEventListener("loadingdone", () => this.renderGridRowsOnly());
   }
 
   bootFromLocationHash() {
@@ -762,16 +819,6 @@ class BloodcellsEngine {
     }
   }
 
-  getWorkerCode() {
-    if (!this.workerCodePromise) {
-      this.workerCodePromise = fetch("/formula-worker.js").then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.text();
-      });
-    }
-    return this.workerCodePromise;
-  }
-
   buildSandboxSrcdoc() {
     // Opaque null origin (no allow-same-origin) + strict CSP enforced by the browser engine.
     const csp =
@@ -786,13 +833,7 @@ class BloodcellsEngine {
     const payload = msg.payload;
     if (!payload) return;
     if (payload.type === "bridge-ready") {
-      this.getWorkerCode()
-        .then((code) => {
-          if (this.sandboxFrame?.contentWindow) {
-            this.sandboxFrame.contentWindow.postMessage({ __bcHost: 1, type: "boot", code }, "*");
-          }
-        })
-        .catch(() => {});
+      this.sandboxFrame.contentWindow.postMessage({ __bcHost: 1, type: "boot", code: formulaWorkerCode }, "*");
       return;
     }
     if (payload.type === "ready") {
@@ -1581,6 +1622,7 @@ class BloodcellsEngine {
         ev.stopPropagation();
         const val = inp.value;
         this.editingCell = null;
+        this.focusGrid();
         this.setCellValue(k, val);
         if (pos) {
           const nextRow = Math.min(MAX_GRID_ROWS, pos.row + 1);
@@ -1592,6 +1634,7 @@ class BloodcellsEngine {
         ev.preventDefault();
         ev.stopPropagation();
         this.editingCell = null;
+        this.focusGrid();
         this.render();
       }
     });
@@ -1661,8 +1704,7 @@ class BloodcellsEngine {
       const tab = e.target?.closest?.(".bc-tab");
       if (!tab) return;
       e.preventDefault();
-      const name = tab.textContent?.trim();
-      const idx = this.sheets.findIndex((s) => s.name === name);
+      const idx = this.sheetLabels().indexOf(tab.textContent?.trim());
       if (idx >= 0) this.openSheetContextMenu(idx, tab, e.clientX, e.clientY);
     });
     document.addEventListener("mousedown", (e) => {
@@ -1673,6 +1715,7 @@ class BloodcellsEngine {
     window.addEventListener("resize", () => {
       this.closeContextMenu();
       this.closeTabRename();
+      this.renderGridRowsOnly();
     });
 
     // Global pointer move/up for range selection and fill-handle drag
@@ -1816,8 +1859,7 @@ class BloodcellsEngine {
     }
     if (cmd.startsWith("tab:")) {
       this.closeContextMenu();
-      const name = cmd.slice(4);
-      const idx = this.sheets.findIndex((s) => s.name === name);
+      const idx = this.sheetLabels().indexOf(cmd.slice(4));
       if (idx >= 0) {
         this.activeSheetIdx = idx;
         this.editingCell = null;
@@ -1850,15 +1892,7 @@ class BloodcellsEngine {
       const prop = cmd.slice(7);
       const sh = this.sheet;
       const cur = sh.styles.get(sh.activeCell) || {};
-      const nextVal = !cur[prop];
-      this.forEachSelectedCell(sh, (k) => {
-        const s = sh.styles.get(k) || {};
-        const nextStyle = { ...s, [prop]: nextVal };
-        sh.styles.set(k, nextStyle);
-        this.commitOp(OP_TYPES.SET_STYLE, { cell: k, style: nextStyle });
-      });
-      this.render();
-      this.syncToBlood();
+      this.styleSelection(sh, { [prop]: !cur[prop] });
       return;
     }
     if (cmd.startsWith("formula-commit:")) {
@@ -1887,23 +1921,12 @@ class BloodcellsEngine {
     const sh = this.sheet;
     switch (act) {
       case "mode-main": {
-        this.releaseSheetState(this.sheets[0]);
-        this.sheets[0] = createQ4Sheet();
-        this.activeSheetIdx = 0;
-        this.docName = "q4_saas_metrics.csv";
         this.mode = "main";
-        this.recalc(this.sheet);
-        this.render();
-        this.syncToBlood();
+        this.replaceSheet(0, createQ4Sheet(), TEMPLATE_DOC_NAME);
         break;
       }
       case "mode-errors": {
-        this.releaseSheetState(this.sheets[0]);
-        this.sheets[0] = createQ4Sheet();
-        this.activeSheetIdx = 0;
-        this.docName = "q4_saas_metrics.csv";
-        this.mode = "errors";
-        const s = this.sheets[0];
+        const s = createQ4Sheet();
         s.revertedBackup = new Map([
           ["E3", s.cells.get("E3")],
           ["E4", s.cells.get("E4")],
@@ -1920,21 +1943,17 @@ class BloodcellsEngine {
         s.cells.set("I7", "Shifted formula");
         s.fillPreview = { startRow: 6, endRow: 9, col: 4 };
         s.activeCell = "E3";
-        this.recalc(s);
-        this.render();
-        this.syncToBlood();
+        this.mode = "errors";
+        this.replaceSheet(0, s, TEMPLATE_DOC_NAME);
         break;
       }
       case "mode-import": {
         const emptyIdx = this.sheets.findIndex((s) => s.showImportCard);
-        if (emptyIdx >= 0) {
-          this.activeSheetIdx = emptyIdx;
-        } else {
-          this.sheets.push(createEmptySheet(`Sheet${this.sheets.length + 1}`));
-          this.activeSheetIdx = this.sheets.length - 1;
+        if (emptyIdx < 0) {
+          this.addEmptySheet();
+          break;
         }
-        this.sheet.showImportCard = true;
-        this.docName = "untitled";
+        this.activeSheetIdx = emptyIdx;
         this.mode = "import";
         this.render();
         this.syncToBlood();
@@ -1953,14 +1972,7 @@ class BloodcellsEngine {
         break;
       }
       case "add-sheet": {
-        const name = `Sheet${this.sheets.length + 1}`;
-        const ns = createEmptySheet(name);
-        this.sheets.push(ns);
-        this.activeSheetIdx = this.sheets.length - 1;
-        this.mode = "import";
-        this.commitOp(OP_TYPES.ADD_SHEET, { name, sheetId: ns.id });
-        this.render();
-        this.syncToBlood();
+        this.addEmptySheet();
         break;
       }
       case "undo":
@@ -1973,50 +1985,21 @@ class BloodcellsEngine {
         this.clearSelectedCells();
         break;
       case "fmt-currency":
-        this.forEachSelectedCell(sh, (k) => {
-          const fmt = { type: "currency", decimals: 2 };
-          sh.formats.set(k, fmt);
-          this.commitOp(OP_TYPES.SET_FORMAT, { cell: k, format: fmt });
-        });
-        this.render();
-        this.syncToBlood();
+        this.formatSelection(sh, () => ({ type: "currency", decimals: 2 }));
         break;
       case "fmt-percent":
-        this.forEachSelectedCell(sh, (k) => {
-          const fmt = { type: "percent", decimals: 1, signed: true };
-          sh.formats.set(k, fmt);
-          this.commitOp(OP_TYPES.SET_FORMAT, { cell: k, format: fmt });
-        });
-        this.render();
-        this.syncToBlood();
+        this.formatSelection(sh, () => ({ type: "percent", decimals: 1, signed: true }));
         break;
       case "fmt-decimals": {
-        const f = sh.formats.get(sh.activeCell) || { type: "number", decimals: 0 };
-        const nextDec = f.decimals === 2 ? 0 : 2;
-        this.forEachSelectedCell(sh, (k) => {
-          const curF = sh.formats.get(k) || { type: "number", decimals: 0 };
-          const fmt = { ...curF, decimals: nextDec };
-          sh.formats.set(k, fmt);
-          this.commitOp(OP_TYPES.SET_FORMAT, { cell: k, format: fmt });
-        });
-        this.render();
-        this.syncToBlood();
+        const decimals = sh.formats.get(sh.activeCell)?.decimals === 2 ? 0 : 2;
+        this.formatSelection(sh, (cur) => ({ type: "number", ...cur, decimals }));
         break;
       }
       case "align-left":
       case "align-center":
-      case "align-right": {
-        const align = act.slice(6);
-        this.forEachSelectedCell(sh, (k) => {
-          const cur = sh.styles.get(k) || {};
-          const nextStyle = { ...cur, align };
-          sh.styles.set(k, nextStyle);
-          this.commitOp(OP_TYPES.SET_STYLE, { cell: k, style: nextStyle });
-        });
-        this.render();
-        this.syncToBlood();
+      case "align-right":
+        this.styleSelection(sh, { align: act.slice(6) });
         break;
-      }
       case "toggle-gridlines":
         sh.showGridlines = !sh.showGridlines;
         this.render();
@@ -2056,8 +2039,7 @@ class BloodcellsEngine {
       case "copy-tsv": {
         const bounds = this.getSelectionBounds(sh);
         const txt = this.getSelectionTsv(sh);
-        navigator.clipboard?.writeText(txt).catch(() => {});
-        this.showToast(`Copied ${bounds.label}`);
+        this.copyText(txt, `Copied ${bounds.label}`);
         break;
       }
       case "share-opened": {
@@ -2066,23 +2048,24 @@ class BloodcellsEngine {
       }
       case "start-room": {
         this.collab.startNewRoom().then((link) => {
-          navigator.clipboard?.writeText(link).catch(() => {});
-          this.showToast("Live E2EE room started — link copied");
-          this.syncToBlood();
-        }).catch(() => this.showToast("Could not start live room"));
+          this.copyText(link, "Live room started, link copied");
+        }).catch((err) => {
+          console.error("Could not start a live room:", err);
+          this.showToast("Could not start live room");
+        });
         break;
       }
       case "copy-share": {
-        const link = this.collab.getShareLink();
-        navigator.clipboard?.writeText(link).catch(() => {});
-        this.showToast(this.collab.roomId ? "Room link copied" : "Workbook link copied");
+        this.copyText(this.collab.getShareLink(), "Room link copied");
         break;
       }
       case "copy-snapshot": {
         this.collab.encodeSnapshotLink().then((link) => {
-          navigator.clipboard?.writeText(link).catch(() => {});
-          this.showToast("Zero-server snapshot link copied");
-        }).catch(() => this.showToast("Snapshot too large or failed"));
+          this.copyText(link, "Snapshot link copied");
+        }).catch((err) => {
+          console.error("Could not make a snapshot link:", err);
+          this.showToast("Could not make a snapshot link");
+        });
         break;
       }
       case "leave-room": {
@@ -2134,48 +2117,22 @@ class BloodcellsEngine {
         return asc ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
       });
     }
-    const deltas = [];
-    const batchEntries = [];
+    const edit = { cells: [], formats: [], styles: [] };
     rows.forEach((row, i) => {
-      const rn = i + 2;
-      for (let c = 0; c < COLS; c++) {
-        const k = keyOf(c, rn);
-        const [v, f, st] = row.entries[c];
-        const before = sh.cells.has(k) ? sh.cells.get(k) : null;
-        const after = v !== undefined ? v : null;
-        if (before !== after) {
-          deltas.push({ cell: k, before, after });
-          batchEntries.push([k, after ?? ""]);
-        }
-        if (v !== undefined) sh.cells.set(k, v);
-        else sh.cells.delete(k);
-        if (f) sh.formats.set(k, f);
-        else sh.formats.delete(k);
-        if (st) sh.styles.set(k, st);
-        else sh.styles.delete(k);
-      }
+      row.entries.forEach(([value, format, style], c) => {
+        const k = keyOf(c, i + 2);
+        edit.cells.push([k, value ?? ""]);
+        edit.formats.push([k, format ?? null]);
+        edit.styles.push([k, style ?? null]);
+      });
     });
-    if (deltas.length) {
-      this.recordDeltaUndo(sh, deltas);
-      this.commitOp(OP_TYPES.SORT_ROWS, { colIdx, asc, entries: batchEntries });
-    }
-    this.markFullDirty(sh);
-    this.recalc(sh);
-    this.render();
-    this.syncToBlood();
+    this.editCells(sh, edit);
   }
 
   markDirty(sh, k) {
     if (!sh) return;
     if (!sh.dirtyKeys) sh.dirtyKeys = new Set();
     sh.dirtyKeys.add(k);
-  }
-
-  markFullDirty(sh) {
-    if (!sh) return;
-    sh.wasmSynced = false;
-    sh.workerSyncedGen = 0;
-    if (sh.dirtyKeys) sh.dirtyKeys.clear();
   }
 
   releaseSheetState(sh) {
@@ -2188,106 +2145,84 @@ class BloodcellsEngine {
     sh.workerSyncedGen = 0;
   }
 
-  pushUndo() {
-    const sh = this.sheet;
-    this.undoStack.push({
-      kind: "snapshot",
-      sheetIdx: this.activeSheetIdx,
-      sheetId: sh.id,
-      cells: new Map(sh.cells),
-      fillPreview: sh.fillPreview ? { ...sh.fillPreview } : null,
-      revertedBackup: sh.revertedBackup ? new Map(sh.revertedBackup) : null,
-    });
-    if (this.undoStack.length > 40) this.undoStack.shift();
-    this.redoStack.length = 0;
-  }
-
-  recordDeltaUndo(sh, deltas) {
-    if (!deltas || !deltas.length) return;
-    this.undoStack.push({
-      kind: "delta",
-      sheetIdx: this.sheets.indexOf(sh),
-      sheetId: sh.id,
-      deltas,
-      fillPreview: sh.fillPreview ? { ...sh.fillPreview } : null,
-    });
-    if (this.undoStack.length > 80) this.undoStack.shift();
-    this.redoStack.length = 0;
-  }
-
-  _applyUndoEntry(entry, direction) {
-    const sh = this.sheets.find((s) => s.id === entry.sheetId) || this.sheets[entry.sheetIdx];
-    if (!sh) return;
-    if (entry.kind === "delta") {
-      const batch = [];
-      for (const d of entry.deltas) {
-        const targetVal = direction === "undo" ? d.before : d.after;
-        if (targetVal === null || targetVal === undefined || targetVal === "") {
-          sh.cells.delete(d.cell);
-          batch.push([d.cell, ""]);
-        } else {
-          sh.cells.set(d.cell, String(targetVal));
-          batch.push([d.cell, String(targetVal)]);
-        }
-        this.markDirty(sh, d.cell);
+  /**
+   * Changes cells. Records undo history and tells the other people in the room, but only about what really
+   * changed. A value of "" and a format or style of null mean "none".
+   */
+  editCells(sh, { cells = [], formats = [], styles = [], rowCount = 0 }, { undoable = true } = {}) {
+    const changes = {
+      cells: cells
+        .map(([k, after]) => [k, sh.cells.get(k) ?? "", after])
+        .filter(([, before, after]) => before !== after),
+      formats: formats
+        .map(([k, after]) => [k, sh.formats.get(k) ?? null, after])
+        .filter(([, before, after]) => JSON.stringify(before) !== JSON.stringify(after)),
+      styles: styles
+        .map(([k, after]) => [k, sh.styles.get(k) ?? null, after])
+        .filter(([, before, after]) => JSON.stringify(before) !== JSON.stringify(after)),
+    };
+    if (changes.cells.length || changes.formats.length || changes.styles.length) {
+      const edit = { ...pickChanges(changes, "after"), rowCount };
+      if (undoable) {
+        this.undoStack.push({ sheetId: sh.id, changes });
+        if (this.undoStack.length > MAX_UNDO) this.undoStack.shift();
+        this.redoStack.length = 0;
       }
-      // Emit forward LWW ops so peers converge without reverting other users' cells.
-      if (batch.length === 1) {
-        this.commitOp(OP_TYPES.SET_CELL, { cell: batch[0][0], value: batch[0][1] });
-      } else if (batch.length > 1) {
-        this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries: batch });
-      }
-    } else {
-      sh.cells = entry.cells;
-      sh.fillPreview = entry.fillPreview;
-      sh.revertedBackup = entry.revertedBackup;
-      this.markFullDirty(sh);
+      this.writeCells(sh, edit);
+      this.syncLog.recordLocal(sh.id, OP_TYPES.EDIT_CELLS, edit);
     }
-    this.recalc(sh);
     this.render();
     this.syncToBlood();
   }
 
-  undo() {
-    const entry = this.undoStack.pop();
-    if (!entry) return;
-    const sh = this.sheets.find((s) => s.id === entry.sheetId) || this.sheets[entry.sheetIdx];
-    if (!sh) return;
-    if (entry.kind === "delta") {
-      this.redoStack.push(entry);
-      this._applyUndoEntry(entry, "undo");
-    } else {
-      this.redoStack.push({
-        kind: "snapshot",
-        sheetIdx: entry.sheetIdx,
-        sheetId: sh.id,
-        cells: new Map(sh.cells),
-        fillPreview: sh.fillPreview ? { ...sh.fillPreview } : null,
-        revertedBackup: sh.revertedBackup ? new Map(sh.revertedBackup) : null,
-      });
-      this._applyUndoEntry(entry, "undo");
+  /** Puts values into a sheet without telling anybody. For editCells and for changes made by others. */
+  writeCells(sh, { cells, formats, styles, rowCount }) {
+    for (const [k, value] of cells) {
+      if (value === "") sh.cells.delete(k);
+      else sh.cells.set(k, value);
+      this.markDirty(sh, k);
     }
+    for (const [k, format] of formats) {
+      if (format) sh.formats.set(k, format);
+      else sh.formats.delete(k);
+    }
+    for (const [k, style] of styles) {
+      if (style) sh.styles.set(k, style);
+      else sh.styles.delete(k);
+    }
+    sh.rowCount = Math.max(sh.rowCount, rowCount);
+    if (!cells.length) return;
+    sh.showImportCard = false;
+    // A sheet in the background is calculated when its tab is opened.
+    if (sh === this.sheet) this.recalc(sh);
+  }
+
+  undo() {
+    this.moveThroughHistory(this.undoStack, this.redoStack, "before");
   }
 
   redo() {
-    const entry = this.redoStack.pop();
+    this.moveThroughHistory(this.redoStack, this.undoStack, "after");
+  }
+
+  moveThroughHistory(from, to, side) {
+    const entry = from.pop();
     if (!entry) return;
-    const sh = this.sheets.find((s) => s.id === entry.sheetId) || this.sheets[entry.sheetIdx];
-    if (!sh) return;
-    if (entry.kind === "delta") {
-      this.undoStack.push(entry);
-      this._applyUndoEntry(entry, "redo");
-    } else {
-      this.undoStack.push({
-        kind: "snapshot",
-        sheetIdx: entry.sheetIdx,
-        sheetId: sh.id,
-        cells: new Map(sh.cells),
-        fillPreview: sh.fillPreview ? { ...sh.fillPreview } : null,
-        revertedBackup: sh.revertedBackup ? new Map(sh.revertedBackup) : null,
-      });
-      this._applyUndoEntry(entry, "redo");
-    }
+    to.push(entry);
+    const sh = this.sheets.find((s) => s.id === entry.sheetId);
+    this.editCells(sh, pickChanges(entry.changes, side), { undoable: false });
+  }
+
+  formatSelection(sh, next) {
+    const formats = [];
+    this.forEachSelectedCell(sh, (k) => formats.push([k, next(sh.formats.get(k))]));
+    this.editCells(sh, { formats });
+  }
+
+  styleSelection(sh, patch) {
+    const styles = [];
+    this.forEachSelectedCell(sh, (k) => styles.push([k, { ...sh.styles.get(k), ...patch }]));
+    this.editCells(sh, { styles });
   }
 
   getRawCell(sh, k) {
@@ -2301,239 +2236,162 @@ class BloodcellsEngine {
     return "";
   }
 
-  // --- Sync-Ready Operation Log & CRDT/LWW Hooks (future blood-web pkg/sync) ---
-  getSyncLog() {
-    return this.syncLog;
-  }
-
   subscribeOps(fn) {
     return this.syncLog.subscribe(fn);
   }
 
-  commitOp(type, payload, { record = true } = {}) {
-    if (record && !this._applyingRemote) {
-      const sh = this.sheet;
-      return this.syncLog.recordLocal(sh?.id ?? 0, sh?.name ?? "", type, payload);
-    }
-    return null;
-  }
-
-  applyRemoteOp(op) {
-    const res = this.syncLog.acceptRemote(op);
-    if (!res.applied) return false;
-    this._applyingRemote = true;
-    try {
-      const sh =
-        (op.sheetId && this.sheets.find((s) => s.id === op.sheetId)) ||
-        this.sheets.find((s) => s.name === op.sheetName) ||
-        this.sheet;
-      const p = op.payload || {};
-      switch (op.type) {
-        case OP_TYPES.SET_CELL:
-          sh.showImportCard = false;
-          if (p.value === "" || p.value === null || p.value === undefined) sh.cells.delete(p.cell);
-          else sh.cells.set(p.cell, String(p.value));
-          this.markDirty(sh, p.cell);
-          this.recalc(sh);
-          break;
-        case OP_TYPES.SET_CELLS_BATCH:
-        case OP_TYPES.SORT_ROWS:
-          sh.showImportCard = false;
-          for (const [k, v] of p.entries || []) {
-            if (v === "" || v === null || v === undefined) sh.cells.delete(k);
-            else sh.cells.set(k, String(v));
-            this.markDirty(sh, k);
-          }
-          if (p.rowCount) sh.rowCount = Math.max(sh.rowCount, p.rowCount);
-          this.recalc(sh);
-          break;
-        case OP_TYPES.SET_FORMAT:
-          if (p.format) sh.formats.set(p.cell, { ...p.format });
-          break;
-        case OP_TYPES.SET_STYLE:
-          if (p.style) sh.styles.set(p.cell, { ...p.style });
-          break;
-        case OP_TYPES.ADD_SHEET:
-          if (p.name && !this.sheets.some((s) => s.name === p.name || (p.sheetId && s.id === p.sheetId))) {
-            const ns = createEmptySheet(p.name);
-            if (p.sheetId) {
-              ns.id = p.sheetId;
-              if (p.sheetId >= _nextSheetId) _nextSheetId = p.sheetId + 1;
-            }
-            this.sheets.push(ns);
-          }
-          break;
-        case OP_TYPES.DUPLICATE_SHEET: {
-          if (p.name && !this.sheets.some((s) => s.name === p.name)) {
-            const src = this.sheets.find((s) => (p.srcId && s.id === p.srcId) || s.name === p.srcName);
-            if (src) this.duplicateSheet(this.sheets.indexOf(src), { record: false, forcedName: p.name, forcedId: p.sheetId });
-          }
-          break;
-        }
-        case OP_TYPES.MOVE_SHEET: {
-          const target = this.sheets.find((s) => (p.sheetId && s.id === p.sheetId) || s.name === p.name);
-          if (target && typeof p.toIdx === "number") {
-            const fromIdx = this.sheets.indexOf(target);
-            const toIdx = Math.max(0, Math.min(this.sheets.length - 1, p.toIdx));
-            if (fromIdx !== toIdx) {
-              const [mv] = this.sheets.splice(fromIdx, 1);
-              this.sheets.splice(toIdx, 0, mv);
-              if (this.activeSheetIdx === fromIdx) this.activeSheetIdx = toIdx;
-            }
-          }
-          break;
-        }
-        case OP_TYPES.RENAME_SHEET:
-          if (p.newName) {
-            const target = this.sheets.find((s) => (p.sheetId && s.id === p.sheetId) || s.name === p.oldName);
-            if (target) target.name = p.newName;
-          }
-          break;
-        case OP_TYPES.DELETE_SHEET:
-          if (this.sheets.length > 1) {
-            const idx = this.sheets.findIndex((s) => (p.sheetId && s.id === p.sheetId) || s.name === p.name);
-            if (idx >= 0) this.deleteSheet(idx, { record: false });
-          }
-          break;
-        default:
-          break;
-      }
-      this.render();
-      this.syncToBlood();
-      return true;
-    } finally {
-      this._applyingRemote = false;
-    }
-  }
-
+  /** Applies operations from somebody else, as far as they are newer than what we have. */
   applyRemoteOps(ops) {
     let applied = 0;
-    for (let i = 0; i < ops.length; i++) {
-      if (this.applyRemoteOp(ops[i])) applied++;
+    for (const op of ops) {
+      const sh = this.sheets.find((s) => s.id === op.sheetId);
+      const isAboutSheet = op.type !== OP_TYPES.ORDER_SHEETS && op.type !== OP_TYPES.RENAME_DOC;
+      if (isAboutSheet && Boolean(sh) === (op.type === OP_TYPES.ADD_SHEET)) continue;
+      const won = this.syncLog.acceptRemote(op);
+      if (!won) continue;
+      applied++;
+      switch (won.type) {
+        case OP_TYPES.EDIT_CELLS:
+          this.writeCells(sh, won.payload);
+          break;
+        case OP_TYPES.ADD_SHEET:
+          this.sheets.push(sheetFromJson(won.payload.sheet));
+          break;
+        case OP_TYPES.RENAME_SHEET:
+          sh.name = won.payload.name;
+          break;
+        case OP_TYPES.DELETE_SHEET:
+          this.dropSheet(sh);
+          break;
+        case OP_TYPES.ORDER_SHEETS:
+          this.sheetOrder = won.payload.order;
+          break;
+        case OP_TYPES.RENAME_DOC:
+          this.docName = won.payload.name;
+          break;
+      }
+    }
+    if (applied) {
+      this.sortSheets();
+      this.render();
+      this.syncToBlood();
     }
     return applied;
   }
 
   exportSnapshot() {
     return {
-      version: 2,
+      version: SNAPSHOT_VERSION,
       docName: this.docName,
-      activeSheetIdx: this.activeSheetIdx,
+      activeSheetId: this.sheet.id,
+      sheetOrder: this.sheetOrder,
       clock: this.syncLog.clock,
-      lww: this.syncLog.getVersionMap(),
-      sheets: this.sheets.map((s) => ({
-        id: s.id,
-        name: s.name,
-        rowCount: s.rowCount,
-        totalRow: s.totalRow,
-        activeCell: s.activeCell,
-        showImportCard: s.showImportCard,
-        cells: Array.from(s.cells.entries()),
-        formats: Array.from(s.formats.entries()),
-        styles: Array.from(s.styles.entries()),
-      })),
+      versions: this.syncLog.getVersions(),
+      sheets: this.sheets.map(sheetToJson),
     };
   }
 
+  /** Replaces the workbook. */
   importSnapshot(snap) {
-    if (!snap || !Array.isArray(snap.sheets) || !snap.sheets.length) return false;
-    for (const s of this.sheets) this.releaseSheetState(s);
-    this.docName = snap.docName || this.docName;
-    this.sheets = snap.sheets.map((raw) => {
-      const sh = createEmptySheet(raw.name || "Sheet1");
-      if (raw.id) {
-        sh.id = raw.id;
-        if (raw.id >= _nextSheetId) _nextSheetId = raw.id + 1;
-      }
-      sh.rowCount = raw.rowCount || MIN_VISIBLE_ROWS;
-      sh.totalRow = raw.totalRow ?? -1;
-      sh.activeCell = raw.activeCell || "A1";
-      sh.showImportCard = !!raw.showImportCard;
-      sh.cells = new Map(raw.cells || []);
-      sh.formats = new Map(raw.formats || []);
-      sh.styles = new Map(raw.styles || []);
-      return sh;
-    });
-    this.activeSheetIdx = Math.min(this.sheets.length - 1, Math.max(0, snap.activeSheetIdx || 0));
-    this.syncLog.reset({ nextClock: snap.clock || 0, versionMap: snap.lww || null });
-    this.editingCell = null;
+    if (snap.version !== SNAPSHOT_VERSION) throw new Error(`Unsupported snapshot version ${snap.version}`);
+    this.syncLog.reset(snap.clock, snap.versions);
+    this.setWorkbook(snap.sheets.map(sheetFromJson), snap.sheetOrder, snap.docName);
+    this.activeSheetIdx = Math.max(0, this.sheets.findIndex((s) => s.id === snap.activeSheetId));
     this.recalc(this.sheet);
     this.render();
     this.syncToBlood();
-    return true;
+  }
+
+  /** Goes back to the workbook everybody starts with. */
+  resetWorkbook() {
+    const sheets = createTemplateSheets();
+    this.syncLog.reset();
+    this.setWorkbook(sheets, sheets.map((s) => s.id), TEMPLATE_DOC_NAME);
+    this.recalc(this.sheet);
+    this.render();
+    this.syncToBlood();
+  }
+
+  setWorkbook(sheets, order, docName) {
+    for (const s of this.sheets) this.releaseSheetState(s);
+    this.sheets = sheets;
+    this.sheetOrder = order;
+    this.docName = docName;
+    this.activeSheetIdx = 0;
+    this.editingCell = null;
+    this.undoStack.length = 0;
+    this.redoStack.length = 0;
+  }
+
+  /** Takes over whatever is newer in somebody else's workbook, and keeps what is newer in ours. */
+  mergeSnapshot(snap) {
+    if (snap.version !== SNAPSHOT_VERSION) throw new Error(`Unsupported snapshot version ${snap.version}`);
+    const newer = this.syncLog.mergeVersions(snap.clock, snap.versions);
+    const theirs = new Map(snap.sheets.map((json) => [json.id, json]));
+    const edits = new Map();
+    const editOf = (id) => {
+      if (!edits.has(id)) {
+        const { cells, formats, styles } = theirs.get(id);
+        edits.set(id, {
+          from: { cell: new Map(cells), format: new Map(formats), style: new Map(styles) },
+          cell: [],
+          format: [],
+          style: [],
+        });
+      }
+      return edits.get(id);
+    };
+
+    for (const json of snap.sheets) {
+      const known = this.sheets.some((s) => s.id === json.id);
+      if (!known && !this.syncLog.isDeleted(json.id)) this.sheets.push(sheetFromJson(json));
+    }
+    for (const key of newer) {
+      if (key === ORDER_KEY) this.sheetOrder = snap.sheetOrder;
+      else if (key === DOC_KEY) this.docName = snap.docName;
+      else {
+        const [kind, idText, cell] = key.split(":");
+        const id = Number(idText);
+        const sh = this.sheets.find((s) => s.id === id);
+        if (!sh) continue;
+        if (kind === "deleted") this.dropSheet(sh);
+        else if (!theirs.has(id)) continue; // They deleted it, which is a key of its own.
+        else if (kind === "name") sh.name = theirs.get(id).name;
+        else {
+          const edit = editOf(id);
+          edit[kind].push([cell, edit.from[kind].get(cell) ?? (kind === "cell" ? "" : null)]);
+        }
+      }
+    }
+    for (const [id, { cell, format, style }] of edits) {
+      const sh = this.sheets.find((s) => s.id === id);
+      if (sh) this.writeCells(sh, { cells: cell, formats: format, styles: style, rowCount: theirs.get(id).rowCount });
+    }
+    this.sortSheets();
+    this.render();
+    this.syncToBlood();
   }
 
   setCellValue(k, val) {
-    const sh = this.sheet;
-    const before = sh.cells.has(k) ? sh.cells.get(k) : null;
-    const after = val === "" ? null : val;
-    if (before !== after) {
-      this.recordDeltaUndo(sh, [{ cell: k, before, after }]);
-    }
-    sh.showImportCard = false;
-    if (val === "") sh.cells.delete(k);
-    else sh.cells.set(k, val);
-    this.markDirty(sh, k);
-    this.commitOp(OP_TYPES.SET_CELL, { cell: k, value: val });
-    this.recalc(sh);
-    this.render();
-    this.syncToBlood();
+    this.editCells(this.sheet, { cells: [[k, val]] });
   }
 
   revertCell(k) {
     const sh = this.sheet;
-    const prev = sh.revertedBackup?.get(k);
-    const deltas = [];
-    const batch = [];
-    const applyOne = (key, val) => {
-      const before = sh.cells.has(key) ? sh.cells.get(key) : null;
-      const after = val === undefined || val === null || val === "" ? null : val;
-      if (before !== after) {
-        deltas.push({ cell: key, before, after });
-        batch.push([key, after ?? ""]);
-      }
-      if (after === null) sh.cells.delete(key);
-      else sh.cells.set(key, after);
-      this.markDirty(sh, key);
-    };
-    applyOne(k, prev);
-    if (k === "E3" && sh.revertedBackup?.has("E4")) {
-      applyOne("E4", sh.revertedBackup.get("E4"));
-      applyOne("I3", "Volume tier");
-      applyOne("I4", "Annual prepay");
-    }
-    if (deltas.length) {
-      this.recordDeltaUndo(sh, deltas);
-      this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries: batch });
+    const backup = sh.revertedBackup;
+    const cells = [[k, backup?.get(k) ?? ""]];
+    if (k === "E3" && backup?.has("E4")) {
+      cells.push(["E4", backup.get("E4")], ["I3", "Volume tier"], ["I4", "Annual prepay"]);
     }
     sh.fillPreview = null;
-    this.recalc(sh);
-    this.render();
-    this.syncToBlood();
+    this.editCells(sh, { cells });
     this.showToast(`Reverted ${k}`);
   }
 
   replaceWithJs(k) {
-    const sh = this.sheet;
-    const jsExpr = 'range("E2:E11").reduce((a, b) => a + b, 0)';
-    const deltas = [{ cell: k, before: sh.cells.get(k) ?? null, after: jsExpr }];
-    const batch = [[k, jsExpr]];
-    sh.cells.set(k, jsExpr);
-    const fmt = { type: "currency", decimals: 2 };
-    sh.formats.set(k, fmt);
-    this.markDirty(sh, k);
-    this.commitOp(OP_TYPES.SET_FORMAT, { cell: k, format: fmt });
-    if (k === "F8") {
-      deltas.push({ cell: "I8", before: sh.cells.get("I8") ?? null, after: "Converted to JS reduce" });
-      sh.cells.set("I8", "Converted to JS reduce");
-      this.markDirty(sh, "I8");
-      batch.push(["I8", "Converted to JS reduce"]);
-    }
-    this.recordDeltaUndo(sh, deltas);
-    this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries: batch });
-    this.recalc(sh);
-    this.render();
-    this.syncToBlood();
+    const cells = [[k, 'range("E2:E11").reduce((a, b) => a + b, 0)']];
+    if (k === "F8") cells.push(["I8", "Converted to JS reduce"]);
+    this.editCells(this.sheet, { cells, formats: [[k, { type: "currency", decimals: 2 }]] });
     this.showToast(`Converted ${k} to plain JavaScript`);
   }
 
@@ -2723,7 +2581,7 @@ class BloodcellsEngine {
       return this.pendingRecalc;
     }
 
-    // Tier 1: Native Blood 0.0.26 WASM calculation engine (bc_calc) — synchronous once instantiated!
+    // Tier 1: Blood WASM calculation engine (bc_calc) — synchronous once instantiated!
     if (this.calcBridge) {
       // If we are already synced in Tier-2 JS sandbox and only patching cells that don't remove arbitrary JS,
       // still check Blood WASM first (O(dirty) patch!) so removing an arbitrary JS formula promotes back to WASM.
@@ -2742,7 +2600,7 @@ class BloodcellsEngine {
       return p;
     }
 
-    // Boot path (first ~5ms while /bloodcells.wasm compiles): await BloodCalcBridge once, then run Tier 1 or Tier 2.
+    // Boot path (first few ms, while the WASM file compiles): await BloodCalcBridge once, then run Tier 1 or Tier 2.
     const p = this.calcBridgePromise.then((bridge) => {
       if (reqId !== this.workerSeq) return;
       if (bridge) {
@@ -2828,7 +2686,7 @@ class BloodcellsEngine {
     for (let r = r0; r <= maxR; r++) {
       const cols = [];
       for (let c = c0; c <= c1; c++) {
-        cols.push(this.getDisplayText(sh, keyOf(c, r)));
+        cols.push(tsvEscape(this.getDisplayText(sh, keyOf(c, r))));
       }
       lines.push(cols.join("\t"));
     }
@@ -2836,69 +2694,31 @@ class BloodcellsEngine {
   }
 
   clearSelectedCells() {
-    const sh = this.sheet;
-    const bounds = this.getSelectionBounds(sh);
-    if (!bounds.isRange) {
-      this.setCellValue(sh.activeCell, "");
-      return;
-    }
-    sh.showImportCard = false;
-    const entries = [];
-    const deltas = [];
-    this.forEachSelectedCell(sh, (k) => {
-      const before = sh.cells.has(k) ? sh.cells.get(k) : null;
-      if (before !== null) deltas.push({ cell: k, before, after: null });
-      sh.cells.delete(k);
-      this.markDirty(sh, k);
-      entries.push([k, ""]);
-    });
-    if (deltas.length) this.recordDeltaUndo(sh, deltas);
-    this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries });
-    this.recalc(sh);
-    this.render();
-    this.syncToBlood();
+    const cells = [];
+    this.forEachSelectedCell(this.sheet, (k) => cells.push([k, ""]));
+    this.editCells(this.sheet, { cells });
   }
 
   pasteText(txt) {
-    if (!txt) return;
-    if (txt.includes("\t") || txt.includes("\n")) {
-      const rows = parseDelimited(txt);
-      const start = parseKey(this.sheet.activeCell);
-      if (!start) return;
-      this.sheet.showImportCard = false;
-      const entries = [];
-      const deltas = [];
-      rows.forEach((cols, ri) => {
-        cols.forEach((val, ci) => {
-          if (ci < COLS) {
-            const dk = keyOf(start.col + ci, start.row + ri);
-            const before = this.sheet.cells.has(dk) ? this.sheet.cells.get(dk) : null;
-            if (before !== val) deltas.push({ cell: dk, before, after: val });
-            this.sheet.cells.set(dk, val);
-            this.markDirty(this.sheet, dk);
-            entries.push([dk, val]);
-          }
-        });
-      });
-      if (deltas.length) this.recordDeltaUndo(this.sheet, deltas);
-      this.sheet.rowCount = Math.max(this.sheet.rowCount, start.row + rows.length);
-      this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries, rowCount: this.sheet.rowCount });
-      this.recalc(this.sheet);
-      this.render();
-      this.syncToBlood();
-      this.showToast(`Pasted ${rows.length} row(s)`);
-    } else {
+    if (!txt.includes("\t") && !txt.includes("\n")) {
       this.setCellValue(this.sheet.activeCell, txt);
+      return;
     }
+    const start = parseKey(this.sheet.activeCell);
+    const rows = parseDelimited(txt);
+    const cells = rows.flatMap((cols, ri) =>
+      cols.slice(0, COLS - start.col).map((val, ci) => [keyOf(start.col + ci, start.row + ri), val]),
+    );
+    this.editCells(this.sheet, { cells, rowCount: start.row + rows.length });
+    this.showToast(`Pasted ${rows.length} row(s)`);
   }
 
   cutSelection() {
     const sh = this.sheet;
     const bounds = this.getSelectionBounds(sh);
     const txt = this.getSelectionTsv(sh);
-    navigator.clipboard?.writeText(txt).catch(() => {});
     this.clearSelectedCells();
-    this.showToast(`Cut ${bounds.label}`);
+    this.copyText(txt, `Cut ${bounds.label}`);
   }
 
   closeContextMenu(restoreFocus = false) {
@@ -2976,30 +2796,14 @@ class BloodcellsEngine {
         icon: ICONS.bold,
         label: "Bold",
         checked: !!st.bold,
-        run: () => {
-          const next = !st.bold;
-          this.forEachSelectedCell(sh, (k) => {
-            const cur = sh.styles.get(k) || {};
-            sh.styles.set(k, { ...cur, bold: next });
-          });
-          this.render();
-          this.syncToBlood();
-        },
+        run: () => this.styleSelection(sh, { bold: !st.bold }),
       },
       {
         id: "italic",
         icon: ICONS.italic,
         label: "Italic",
         checked: !!st.italic,
-        run: () => {
-          const next = !st.italic;
-          this.forEachSelectedCell(sh, (k) => {
-            const cur = sh.styles.get(k) || {};
-            sh.styles.set(k, { ...cur, italic: next });
-          });
-          this.render();
-          this.syncToBlood();
-        },
+        run: () => this.styleSelection(sh, { italic: !st.italic }),
       },
     ];
 
@@ -3117,7 +2921,7 @@ class BloodcellsEngine {
       }
       const old = sh.name;
       sh.name = raw;
-      this.commitOp(OP_TYPES.RENAME_SHEET, { oldName: old, newName: raw, sheetId: sh.id });
+      this.syncLog.recordLocal(sh.id, OP_TYPES.RENAME_SHEET, { name: raw });
       this.render();
       this.syncToBlood();
       this.showToast(`Renamed ${old} to ${raw}`);
@@ -3140,94 +2944,118 @@ class BloodcellsEngine {
     inp.select();
   }
 
-  duplicateSheet(idx, { record = true, forcedName = "", forcedId = 0 } = {}) {
-    const src = this.sheets[idx];
-    if (!src) return;
-    const base = `Copy of ${src.name}`;
-    let name = forcedName || base;
-    let n = 2;
-    if (!forcedName) {
-      while (this.sheets.some((s) => s.name === name)) {
-        name = `${base} ${n++}`;
-      }
-    }
-    const clone = {
-      ...src,
-      name,
-      cells: new Map(src.cells),
-      formats: new Map(Array.from(src.formats.entries()).map(([k, v]) => [k, { ...v }])),
-      styles: new Map(Array.from(src.styles.entries()).map(([k, v]) => [k, { ...v }])),
-      widths: [...src.widths],
-      fillPreview: src.fillPreview ? { ...src.fillPreview } : null,
-      revertedBackup: src.revertedBackup ? new Map(src.revertedBackup) : null,
-      selection: null,
-      evalCache: new Map(src.evalCache),
-      errors: new Map(Array.from(src.errors.entries()).map(([k, v]) => [k, { ...v }])),
-      ...createSheetRuntimeFields(),
-    };
-    if (forcedId) {
-      clone.id = forcedId;
-      if (forcedId >= _nextSheetId) _nextSheetId = forcedId + 1;
-    }
-    const insertAt = idx + 1;
-    this.sheets.splice(insertAt, 0, clone);
-    for (const st of [this.undoStack, this.redoStack]) {
-      for (const snap of st) {
-        if (snap.sheetIdx >= insertAt) snap.sheetIdx++;
-      }
-    }
-    if (record) {
-      this.commitOp(OP_TYPES.DUPLICATE_SHEET, { srcId: src.id, srcName: src.name, name: clone.name, sheetId: clone.id });
-    }
-    this.activeSheetIdx = insertAt;
+  /** Tab texts. Two people can pick the same name at the same moment, and Blood finds tabs by their text. */
+  sheetLabels() {
+    const seen = new Map();
+    return this.sheets.map((s) => {
+      const n = (seen.get(s.name) ?? 0) + 1;
+      seen.set(s.name, n);
+      return n === 1 ? s.name : `${s.name} (${n})`;
+    });
+  }
+
+  /** A free name close to the wanted one. Commas separate the names that are sent to Blood. */
+  freeSheetName(wanted, except = null) {
+    const base = wanted.replace(/[,\x1c-\x1f]/g, " ").trim() || "Sheet";
+    const taken = new Set(this.sheets.filter((s) => s !== except).map((s) => s.name));
+    let name = base;
+    for (let n = 2; taken.has(name); n++) name = `${base} ${n}`;
+    return name;
+  }
+
+  addEmptySheet() {
+    let n = this.sheets.length + 1;
+    while (this.sheets.some((s) => s.name === `Sheet${n}`)) n++;
+    this.mode = "import";
+    this.insertSheet(createEmptySheet(`Sheet${n}`), this.sheets.length);
+  }
+
+  /** Adds a sheet and opens it. */
+  insertSheet(sh, idx) {
+    this.sheets.splice(idx, 0, sh);
+    this.syncLog.recordLocal(sh.id, OP_TYPES.ADD_SHEET, { sheet: sheetToJson(sh) });
+    this.recordOrder();
+    this.activeSheetIdx = idx;
     this.editingCell = null;
-    this.recalc(clone);
+    if (this.scrollEl) this.scrollEl.scrollTop = 0;
+    this.lastScrollTop = 0;
+    this.recalc(sh);
     this.render();
     this.syncToBlood();
+  }
+
+  /** Puts a new sheet in place of another one and opens it. */
+  replaceSheet(idx, sh, docName) {
+    const old = this.sheets[idx];
+    sh.name = this.freeSheetName(sh.name, old);
+    this.docName = docName;
+    this.syncLog.recordLocal(0, OP_TYPES.RENAME_DOC, { name: docName });
+    this.insertSheet(sh, idx);
+    this.syncLog.recordLocal(old.id, OP_TYPES.DELETE_SHEET, {});
+    this.dropSheet(old);
+    this.recordOrder();
+    this.syncToBlood();
+  }
+
+  duplicateSheet(idx) {
+    const src = this.sheets[idx];
+    const copy = { ...sheetFromJson(sheetToJson(src)), ...createSheetRuntimeFields() };
+    copy.name = this.freeSheetName(`Copy of ${src.name}`);
+    this.insertSheet(copy, idx + 1);
     this.showToast(`Duplicated ${src.name}`);
   }
 
-  deleteSheet(idx, { record = true } = {}) {
+  deleteSheet(idx) {
     if (this.sheets.length <= 1) return;
-    const removed = this.sheets[idx];
-    if (!removed) return;
-    this.releaseSheetState(removed);
-    this.sheets.splice(idx, 1);
-    const remap = (stack) => {
-      for (let i = stack.length - 1; i >= 0; i--) {
-        if (stack[i].sheetIdx === idx) stack.splice(i, 1);
-        else if (stack[i].sheetIdx > idx) stack[i].sheetIdx--;
-      }
-    };
-    remap(this.undoStack);
-    remap(this.redoStack);
-    if (this.activeSheetIdx >= this.sheets.length) this.activeSheetIdx = this.sheets.length - 1;
-    else if (this.activeSheetIdx > idx) this.activeSheetIdx--;
-    if (record) this.commitOp(OP_TYPES.DELETE_SHEET, { name: removed.name, sheetId: removed.id });
-    this.editingCell = null;
-    this.recalc(this.sheet);
+    const sh = this.sheets[idx];
+    this.syncLog.recordLocal(sh.id, OP_TYPES.DELETE_SHEET, {});
+    this.dropSheet(sh);
     this.render();
     this.syncToBlood();
-    this.showToast(`Deleted ${removed.name}`);
+    this.showToast(`Deleted ${sh.name}`);
+  }
+
+  /** Removes a sheet without telling anybody. A workbook always keeps its last sheet. */
+  dropSheet(sh) {
+    if (this.sheets.length <= 1) return;
+    const active = this.sheet;
+    const idx = this.sheets.indexOf(sh);
+    this.releaseSheetState(sh);
+    this.sheets.splice(idx, 1);
+    this.undoStack = this.undoStack.filter((entry) => entry.sheetId !== sh.id);
+    this.redoStack = this.redoStack.filter((entry) => entry.sheetId !== sh.id);
+    if (active !== sh) {
+      this.activeSheetIdx = this.sheets.indexOf(active);
+      return;
+    }
+    this.activeSheetIdx = Math.min(idx, this.sheets.length - 1);
+    this.editingCell = null;
+    this.recalc(this.sheet);
   }
 
   moveSheet(idx, delta) {
     const target = idx + delta;
     if (target < 0 || target >= this.sheets.length) return;
+    const active = this.sheet;
     const [moved] = this.sheets.splice(idx, 1);
     this.sheets.splice(target, 0, moved);
-    const remapIdx = (cur) => {
-      if (cur === idx) return target;
-      if (delta > 0 && cur > idx && cur <= target) return cur - 1;
-      if (delta < 0 && cur >= target && cur < idx) return cur + 1;
-      return cur;
-    };
-    this.activeSheetIdx = remapIdx(this.activeSheetIdx);
-    for (const st of [this.undoStack, this.redoStack]) {
-      for (const snap of st) snap.sheetIdx = remapIdx(snap.sheetIdx);
-    }
-    this.commitOp(OP_TYPES.MOVE_SHEET, { sheetId: moved.id, name: moved.name, toIdx: target });
+    this.activeSheetIdx = this.sheets.indexOf(active);
+    this.recordOrder();
     this.syncToBlood();
+  }
+
+  recordOrder() {
+    this.sheetOrder = this.sheets.map((s) => s.id);
+    this.syncLog.recordLocal(0, OP_TYPES.ORDER_SHEETS, { order: this.sheetOrder });
+  }
+
+  /** Sheets that the order does not mention yet go last, in the same way for everybody. */
+  sortSheets() {
+    const active = this.sheet;
+    const rank = new Map(this.sheetOrder.map((id, i) => [id, i]));
+    const rankOf = (s) => rank.get(s.id) ?? Infinity;
+    this.sheets.sort((a, b) => (rankOf(a) === rankOf(b) ? a.id - b.id : rankOf(a) - rankOf(b)));
+    this.activeSheetIdx = this.sheets.indexOf(active);
   }
 
   cellKeyFromPointer(e) {
@@ -3257,12 +3085,7 @@ class BloodcellsEngine {
 
   onSelectStart(k, e) {
     const sh = this.sheet;
-    if (document.activeElement && this.isTextInputFocused()) {
-      document.activeElement.blur();
-    }
-    if (this.renderMode !== "dom" && this.canvasEl) {
-      try { this.canvasEl.focus({ preventScroll: true }); } catch {}
-    }
+    this.focusGrid();
     const wasEditing = this.editingCell !== null;
     this.editingCell = null;
     if (e.shiftKey) {
@@ -3380,6 +3203,12 @@ class BloodcellsEngine {
     this.syncToBlood();
   }
 
+  /** Takes the focus out of a text field. A hidden one keeps it until the next frame and swallows keys. */
+  focusGrid() {
+    if (this.renderMode === "dom") document.activeElement?.blur();
+    else this.canvasEl.focus({ preventScroll: true });
+  }
+
   selectCell(k) {
     this.sheet.activeCell = k;
     this.sheet.selection = null;
@@ -3412,21 +3241,14 @@ class BloodcellsEngine {
   }
 
   load50kSample() {
-    const sh = createEmptySheet(this.sheet.name || "Raw_Import");
+    const sh = createEmptySheet(this.sheet.name);
     sh.showImportCard = false;
     sh.virtualRows = 50000;
     sh.virtualGen = makeSample50kRow;
     sh.rowCount = 50000;
     sh.activeCell = "E2";
-    this.releaseSheetState(this.sheets[this.activeSheetIdx]);
-    this.sheets[this.activeSheetIdx] = sh;
-    this.docName = "sample_50k_rows.csv";
     this.mode = "main";
-    if (this.scrollEl) this.scrollEl.scrollTop = 0;
-    this.lastScrollTop = 0;
-    this.recalc(sh);
-    this.render();
-    this.syncToBlood();
+    this.replaceSheet(this.activeSheetIdx, sh, "sample_50k_rows.csv");
     this.showToast("Loaded 50,000 rows (sparse virtualized)");
   }
 
@@ -3451,7 +3273,6 @@ class BloodcellsEngine {
     if (parsedRows === 0) {
       const text = new TextDecoder("utf-8").decode(u8Bytes);
       const parsed = parseDelimited(text);
-      if (!parsed.length) return null;
       parsedRows = parsed.length;
       sh.rowCount = Math.max(MIN_VISIBLE_ROWS, parsed.length);
       parsed.forEach((row, ri) => {
@@ -3462,16 +3283,8 @@ class BloodcellsEngine {
       });
       sh.lastCsvEngine = "js-fallback";
     }
-    this.releaseSheetState(this.sheets[this.activeSheetIdx]);
-    this.sheets[this.activeSheetIdx] = sh;
-    this.docName = fileName;
     this.mode = "main";
-    if (this.scrollEl) this.scrollEl.scrollTop = 0;
-    this.lastScrollTop = 0;
-    this.markFullDirty(sh);
-    this.recalc(sh);
-    this.render();
-    this.syncToBlood();
+    this.replaceSheet(this.activeSheetIdx, sh, fileName);
     this.showToast(`Imported ${parsedRows.toLocaleString()} rows from ${fileName}`);
     return sh;
   }
@@ -3576,22 +3389,16 @@ class BloodcellsEngine {
       const srcKey = keyOf(col, startRow);
       const srcRaw = this.getRawCell(sh, srcKey);
       const srcFmt = sh.formats.get(srcKey);
-      this.pushUndo();
       this.ensureRowCapacity(endRow + 2);
-      const batchEntries = [];
+      const cells = [];
+      const formats = [];
       for (let r = startRow + 1; r <= endRow; r++) {
         const dstKey = keyOf(col, r);
-        const val = isFormula(srcRaw) ? shiftFormulaRows(srcRaw, r - startRow) : srcRaw;
-        sh.cells.set(dstKey, val);
-        this.markDirty(sh, dstKey);
-        batchEntries.push([dstKey, val]);
-        if (srcFmt) sh.formats.set(dstKey, { ...srcFmt });
+        cells.push([dstKey, isFormula(srcRaw) ? shiftFormulaRows(srcRaw, r - startRow) : srcRaw]);
+        if (srcFmt) formats.push([dstKey, srcFmt]);
       }
-      this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries: batchEntries, rowCount: sh.rowCount });
       sh.fillPreview = null;
-      this.recalc(sh);
-      this.render();
-      this.syncToBlood();
+      this.editCells(sh, { cells, formats, rowCount: sh.rowCount });
       this.showToast(`Filled ${keyOf(col, startRow)}:${keyOf(col, endRow)}`);
     } else {
       this.sheet.fillPreview = null;
@@ -3616,8 +3423,7 @@ class BloodcellsEngine {
     if (sh.showImportCard) {
       return { rowLabel: "0 rows", meta: "0 cells allocated", status: "sparse grid ready", isErr: false, metaErr: false };
     }
-    const totalRows = sh.virtualRows > 0 ? sh.virtualRows : (sh.cells.size > 0 ? Math.max(0, sh.rowCount - 9) : 0);
-    const rowLabel = sh.virtualRows > 0 ? `${sh.virtualRows.toLocaleString()} rows` : (sh.name === "Q4_Metrics" ? "100,000 rows" : `${sh.cells.size} cells`);
+    const rowLabel = sh.virtualRows > 0 ? `${sh.virtualRows.toLocaleString()} rows` : `${sh.cells.size.toLocaleString()} cells`;
 
     if (sh.errors.size > 0) {
       let firstErrKey = sh.errors.keys().next().value;
@@ -3981,6 +3787,13 @@ class BloodcellsEngine {
     this.refreshBloodGridRefs();
   }
 
+  copyText(text, copiedMsg) {
+    navigator.clipboard.writeText(text).then(
+      () => this.showToast(copiedMsg),
+      () => this.showToast("The browser did not allow copying"),
+    );
+  }
+
   showToast(msg) {
     this.toast = msg;
     if (this.toastTimer) clearTimeout(this.toastTimer);
@@ -4037,16 +3850,8 @@ class BloodcellsEngine {
     const a11y = this.computeA11yStatus(sh);
     const st = sh.styles.get(sh.activeCell) || {};
     const raw = this.getRawCell(sh, sh.activeCell);
-    const colUi = this.collab ? this.collab.getUiSummary() : {
-      status: "local",
-      roomId: "",
-      peerCount: "0",
-      peerAvatars: "",
-      peerList: "",
-      peerTabs: "",
-      displayName: "",
-      shareLink: "",
-    };
+    const colUi = this.collab.getUiSummary();
+    const labels = this.sheetLabels();
     const fields = [
       this.docName,
       m.rowLabel,
@@ -4056,8 +3861,8 @@ class BloodcellsEngine {
       m.metaErr ? "1" : "0",
       m.status,
       m.isErr ? "1" : "0",
-      sh.name,
-      this.sheets.map((s) => s.name).join(","),
+      labels[this.activeSheetIdx],
+      labels.join(","),
       `${Math.round((sh.zoom || 1) * 100)}%`,
       st.bold ? "1" : "0",
       st.italic ? "1" : "0",

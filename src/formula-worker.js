@@ -479,7 +479,7 @@
             const v = st.evalCache.get(rk);
             return typeof v === "number" ? v : (parseNum(v) ?? v);
           }
-          if (!st.cells.has(rk)) return "";
+          if (!st.cells.has(rk)) return 0; // the same as in Blood
           const v = evalOneFormula(rk);
           if (st.errors.has(rk)) throw new Error(`ERR:${rk}`);
           return typeof v === "number" ? v : (parseNum(v) ?? v);
