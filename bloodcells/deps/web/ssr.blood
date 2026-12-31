@@ -12,7 +12,7 @@ priv const SSR_OPTION: u8 = 5u8
 priv const SSR_NO_SEL: u32 = 0xffff_ffffu32
 
 @derive(Copy)
-pub struct SsrFrame {
+priv struct SsrFrame {
     pub tag_off: u32
     pub tag_len: u16
     pub kind: u8
@@ -24,7 +24,7 @@ pub struct SsrFrame {
     pub sel_len: u32
 }
 
-pub struct SsrSink {
+priv struct SsrSink {
     pub out: std.bytes.Bytes
     priv tag_buf: std.bytes.Bytes
     priv sel_buf: std.bytes.Bytes
@@ -163,8 +163,9 @@ priv fn ssr_parent_sel(s: SsrSink) -> (u32, u32) {
     (p.sel_off, p.sel_len)
 }
 
-@inline(never)
 pub fn SsrSink.flush_open(mut s: SsrSink) {
+    // On wasm32, SSR buffers into `ViewCore.tree`; callers must use `ViewCore.flush_ssr`.
+    assert !(std.os.target() is .Wasm)
     if !s.tag_open { return }
     s.tag_open = false
     s.class_end = 0u64
@@ -177,6 +178,11 @@ pub fn SsrSink.flush_open(mut s: SsrSink) {
         s.out.push_byte('>')
         return
     }
+    ssr_flush_open_special(mut s, top, kind)
+}
+
+@inline(never)
+priv fn ssr_flush_open_special(mut s: SsrSink, top: u64, kind: u8) {
     if kind == SSR_TEXTAREA {
         s.out.push_byte('>')
         if s.has_pending_val {
@@ -237,16 +243,15 @@ pub fn SsrSink.flush_open(mut s: SsrSink) {
     }
 }
 
-@inline(never)
-pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
+priv fn ssr_open_head(mut s: SsrSink, tag: str) -> bool {
     if s.suppress_depth > 0u32 {
         s.suppress_depth += 1u32
-        return
+        return false
     }
     if s.tag_open { s.flush_open() }
     if s.suppress_depth > 0u32 {
         s.suppress_depth += 1u32
-        return
+        return false
     }
     // If a text-only <option> unexpectedly contains a child element, flush its buffered head.
     let sn = s.stack.len()
@@ -279,6 +284,46 @@ pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
     s.class_empty = false
     s.has_pending_val = false
     s.tag_open = true
+    true
+}
+
+pub fn SsrSink.open_cls(mut s: SsrSink, tag: str, class: str) {
+    if !ssr_open_head(mut s, tag) { return }
+    if !class.is_empty() {
+        s.out.push_str(" class=\"")
+        push_escaped(mut s.out, class)
+        s.class_end = s.out.len()
+        s.out.push_byte('"')
+    }
+}
+
+pub fn SsrSink.push_cls_text(mut s: SsrSink, tag: str, class: str, text: str) {
+    if s.suppress_depth == 0u32 && ssr_tag_kind(tag) == SSR_NORMAL {
+        if s.tag_open { s.flush_open() }
+        let sn = s.stack.len()
+        if s.suppress_depth == 0u32 && (sn == 0u64 || !s.stack[sn - 1u64].buf_opt) {
+            s.out.push_byte('<')
+            s.out.push_str(tag)
+            if !class.is_empty() {
+                s.out.push_str(" class=\"")
+                push_escaped(mut s.out, class)
+                s.out.push_byte('"')
+            }
+            s.out.push_byte('>')
+            push_escaped(mut s.out, text)
+            s.out.push_str("</")
+            s.out.push_str(tag)
+            s.out.push_byte('>')
+            return
+        }
+    }
+    SsrSink.open_cls(mut s, tag, class)
+    SsrSink.push_text(mut s, text)
+    SsrSink.close_el(mut s)
+}
+
+pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
+    if !ssr_open_head(mut s, tag) { return }
 
     if !a.id.is_empty() {
         s.out.push_str(" id=\"")
@@ -330,7 +375,6 @@ pub fn SsrSink.open_el(mut s: SsrSink, tag: str, a: Attrs) {
     }
 }
 
-@inline(never)
 pub fn SsrSink.close_el(mut s: SsrSink) {
     if s.suppress_depth > 0u32 {
         let sn = s.stack.len()
@@ -375,7 +419,6 @@ pub fn SsrSink.close_el(mut s: SsrSink) {
     s.tag_buf.truncate(toff)
 }
 
-@inline(never)
 pub fn SsrSink.push_text(mut s: SsrSink, text: str) {
     if s.suppress_depth > 0u32 { return }
     if s.tag_open { s.flush_open() }
@@ -387,6 +430,18 @@ pub fn SsrSink.push_text(mut s: SsrSink, text: str) {
         return
     }
     push_escaped(mut s.out, text)
+}
+
+/// Place of the innermost open element's children.
+pub fn SsrSink.html_place(s: SsrSink) -> HtmlPlace {
+    let place: HtmlPlace = .Wrapped
+    let tv = s.tag_buf.view_of()
+    for i in 0..s.stack.len() {
+        let f = s.stack[i]
+        let lo = f.tag_off.to_u64()
+        place = HtmlPlace.inside_bytes(place, tv[lo..(lo + f.tag_len.to_u64())])
+    }
+    place
 }
 
 pub fn SsrSink.push_raw_str(mut s: SsrSink, html: str) {
@@ -507,100 +562,204 @@ pub fn SsrSink.set_bool_prop(mut s: SsrSink, name: str, val: bool) {
     }
 }
 
-priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
-    out.push_str("<!doctype html><html lang=\"")
-    if head.lang.is_empty() { out.push_str("en") } else { push_escaped(mut out, head.lang) }
-    out.push_byte('"')
-    match head.dir {
-        .Rtl => out.push_str(" dir=\"rtl\""),
-        .Auto => out.push_str(" dir=\"auto\""),
-        _ => (),
-    }
-    out.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
-    if !head.title.is_empty() {
-        out.push_str("<title>")
-        push_escaped(mut out, head.title)
-        out.push_str("</title>")
-    }
-    if !head.description.is_empty() {
-        out.push_str("<meta name=\"description\" content=\"")
-        push_escaped(mut out, head.description)
-        out.push_str("\">")
-    }
-    if !head.theme_color.is_empty() {
-        out.push_str("<meta name=\"theme-color\" content=\"")
-        push_escaped(mut out, head.theme_color)
-        out.push_str("\">")
-    }
-    if head.noindex {
-        out.push_str("<meta name=\"robots\" content=\"noindex\">")
-    }
-    if !head.icon.is_empty() && is_safe_url(head.icon) {
-        out.push_str("<link rel=\"icon\" href=\"")
-        push_escaped(mut out, head.icon)
-        out.push_str("\">")
-    }
-    if !head.styles.is_empty() && is_safe_url(head.styles) {
-        out.push_str("<link rel=\"stylesheet\" href=\"")
-        push_escaped(mut out, head.styles)
-        out.push_str("\">")
-    }
-    if !head.preload.is_empty() && is_safe_url(head.preload) {
-        out.push_str("<link rel=\"preload\" href=\"")
-        push_escaped(mut out, head.preload)
-        out.push_str("\" as=\"fetch\" crossorigin>")
-    }
-    for i in 0..head.more.len() {
-        let t = head.more[i]
-        out.push_byte('<')
-        out.push_str(t.kind)
-        for j in 0..t.attrs.len() {
-            let (k, val) = t.attrs[j]
-            if is_safe_attr_name(k) && (!is_url_attr(k) || is_safe_url(val)) {
-                out.push_byte(' ')
-                out.push_str(k)
-                out.push_str("=\"")
-                push_escaped(mut out, val)
-                out.push_byte('"')
-            }
-        }
-        out.push_byte('>')
-        if !is_void_tag(t.kind) {
-            out.push_str(t.body)
-            out.push_str("</")
-            out.push_str(t.kind)
-            out.push_byte('>')
-        }
-    }
-    out.push_str("</head><body>")
+/// Renders a typed SSR HTML fragment directly to a UTF-8 string (zero `Tree` allocation).
+pub fn render_view<M>(body: (mut View<M>) -> ()) -> str {
+    let v = view_from_core<M>(ViewCore.new_ssr(1024u64))
+    body(mut v)
+    let View { core, routed: _ } = v
+    ViewCore.into_ssr_html(move core)
 }
 
 /// Renders an SSR HTML fragment directly to a UTF-8 string (zero `Tree` allocation).
-pub fn render_html(body: (mut View<Empty>) -> ()) -> str {
-    let v = View.from_core<Empty>(ViewCore.new_ssr(1024u64))
+pub fn render_html(body: (mut View<()>) -> ()) -> str {
+    let v = view_from_core<()>(ViewCore.new_ssr(1024u64))
     body(mut v)
     let View { core, routed: _ } = v
-    core.into_ssr_html()
+    ViewCore.into_ssr_html(move core)
 }
 
 /// Renders a full HTML document directly into a UTF-8 byte buffer (zero `Tree` allocation).
-pub fn page_bytes(head: Head, body: (mut View<Empty>) -> ()) -> Vec<u8> {
-    let v = View.from_core<Empty>(ViewCore.new_ssr(4096u64))
+pub fn page_bytes(head: Head, body: (mut View<()>) -> ()) -> Vec<u8> {
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
     write_page_head(head, mut v.core.ssr.out)
     body(mut v)
-    v.core.ssr.flush_open()
+    ViewCore.flush_ssr(mut v.core)
     v.core.ssr.out.push_str("</body></html>")
     let View { core, routed: _ } = v
-    core.into_ssr_bytes()
+    ViewCore.into_ssr_bytes(move core)
+}
+
+/// Full-document SSR output together with runtime features recorded during rendering.
+@derive(Eq, Show)
+pub struct RenderedPage {
+    pub html: str
+    pub has_tap: bool
+    pub island_count: u64
+}
+
+priv fn is_literal_text_tag(tag: str) -> bool { eq_ci(tag, "script") || eq_ci(tag, "style") }
+
+priv fn is_raw_text_tag(tag: str) -> bool {
+    is_literal_text_tag(tag) || eq_ci(tag, "textarea") || eq_ci(tag, "title")
+}
+
+/// Whether island SSR wraps `View.html` in a `<span>`. Shared by SSR and adoption.
+@derive(Copy, Eq, Show)
+priv enum HtmlPlace {
+    Wrapped
+    /// Directly inside an element whose content is text, or where HTML parsers drop or move a `<span>`.
+    Bare
+    /// Anywhere inside `<svg>` or `<math>`, where a `<span>` ends the graphic.
+    Foreign
+}
+
+/// Place of the children of a `tag` element (raw ASCII/UTF-8 bytes) that is itself at `outer`.
+pub fn HtmlPlace.inside_bytes(outer: HtmlPlace, tag: [u8]) -> HtmlPlace {
+    if outer is .Foreign { return if bytes_eq_ci(tag, "foreignobject") { .Wrapped } else { .Foreign } }
+    if bytes_eq_ci(tag, "svg") || bytes_eq_ci(tag, "math") { return .Foreign }
+    for t in [
+        "script", "style", "textarea", "title",
+        "option", "optgroup", "select", "table", "thead", "tbody", "tfoot", "tr", "colgroup",
+    ] {
+        if bytes_eq_ci(tag, t) { return .Bare }
+    }
+    .Wrapped
+}
+
+/// Place of the children of a `tag` element that is itself at `outer`.
+pub fn HtmlPlace.inside(outer: HtmlPlace, tag: str) -> HtmlPlace {
+    HtmlPlace.inside_bytes(outer, std.bytes.of_str(tag))
+}
+
+priv fn skip_raw_text_end(html: str, start: u64, tag: str) -> u64 {
+    let n = html.len()
+    let tlen = tag.len()
+    let i = start
+    while i + 2u64 + tlen < n {
+        if html.byte(i) == '<' && html.byte(i + 1u64) == '/' {
+            let after = i + 2u64 + tlen
+            let matched = for k in 0..tlen {
+                if to_lower_ascii(html.byte(i + 2u64 + k)) != to_lower_ascii(tag.byte(k)) {
+                    break false
+                }
+            } else { true }
+            if matched {
+                let b = html.byte(after)
+                if b == '>' || b <= 32u8 || b == '/' {
+                    let j = after
+                    while j < n && html.byte(j) != '>' { j += 1u64 }
+                    return if j < n { j + 1u64 } else { n }
+                }
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Scans real HTML start-tag attributes in `html[start..]` for `data-bw-tap` and `data-bw-island`,
+/// ignoring text nodes, comments, attribute values, and raw-text elements (`script`, `style`,
+/// `textarea`, `title`). Kept out of `SsrSink` so client Wasm builds pay 0 bytes.
+pub fn scan_runtime_attrs(html: str, start: u64 = 0u64) -> (bool, u64) {
+    let n = html.len()
+    let i = start
+    let has_tap = false
+    let islands: u64 = 0u64
+    while i < n {
+        if html.byte(i) != '<' { i += 1u64; continue }
+        if i + 1u64 >= n { break }
+        let b1 = html.byte(i + 1u64)
+        if b1 == '!' {
+            if i + 3u64 < n && html.byte(i + 2u64) == '-' && html.byte(i + 3u64) == '-' {
+                let end = html.find_from("-->", i + 4u64) ?? n
+                i = if end < n { end + 3u64 } else { n }
+            } else {
+                let end = html.find_from(">", i + 2u64) ?? n
+                i = if end < n { end + 1u64 } else { n }
+            }
+            continue
+        }
+        if b1 == '/' || !((b1 >= 'a' && b1 <= 'z') || (b1 >= 'A' && b1 <= 'Z')) {
+            i += 1u64
+            continue
+        }
+        let ts = i + 1u64
+        i = ts
+        while i < n {
+            let b = html.byte(i)
+            if b <= 32u8 || b == '>' || b == '/' { break }
+            i += 1u64
+        }
+        let tag = html[ts..i]
+        let tag_has_island = false
+        while i < n {
+            while i < n && (html.byte(i) <= 32u8 || html.byte(i) == '/') { i += 1u64 }
+            if i >= n || html.byte(i) == '>' { break }
+            let ns = i
+            while i < n {
+                let b = html.byte(i)
+                if b <= 32u8 || b == '=' || b == '>' || b == '/' { break }
+                i += 1u64
+            }
+            if i > ns {
+                let aname = html[ns..i]
+                if eq_ci(aname, "data-bw-tap") {
+                    has_tap = true
+                } else if eq_ci(aname, "data-bw-island") && !tag_has_island {
+                    tag_has_island = true
+                    islands += 1u64
+                }
+            }
+            while i < n && html.byte(i) <= 32u8 { i += 1u64 }
+            if i < n && html.byte(i) == '=' {
+                i += 1u64
+                while i < n && html.byte(i) <= 32u8 { i += 1u64 }
+                if i < n && (html.byte(i) == '"' || html.byte(i) == '\'') {
+                    let q = html.byte(i)
+                    i += 1u64
+                    while i < n && html.byte(i) != q { i += 1u64 }
+                    if i < n { i += 1u64 }
+                } else {
+                    while i < n && html.byte(i) > 32u8 && html.byte(i) != '>' { i += 1u64 }
+                }
+            }
+        }
+        if i < n && html.byte(i) == '>' { i += 1u64 }
+        if is_raw_text_tag(tag) {
+            i = skip_raw_text_end(html, i, tag)
+        }
+    }
+    (has_tap, islands)
+}
+
+/// Renders a full HTML document and reports whether `data-bw-tap` or `data-bw-island`
+/// start-tag attributes were emitted inside `<body>` (ignoring `<head>`, text, comments,
+/// attribute values, and raw-text elements).
+pub fn render_page(head: Head, body: (mut View<()>) -> ()) -> RenderedPage {
+    let include_tap = head.include_tap
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
+    write_page_head(head, mut v.core.ssr.out)
+    let body_start = v.core.ssr.out.len()
+    body(mut v)
+    ViewCore.flush_ssr(mut v.core)
+    v.core.ssr.out.push_str("</body></html>")
+    let View { core, routed: _ } = v
+    let html = ViewCore.into_ssr_html(move core)
+    let (has_tap, island_count) = scan_runtime_attrs(html, body_start)
+    RenderedPage {
+        html,
+        has_tap: has_tap || include_tap,
+        island_count,
+    }
 }
 
 /// Renders a full HTML document directly into a UTF-8 `str` (zero `Tree` allocation).
-pub fn page(head: Head, body: (mut View<Empty>) -> ()) -> str {
-    let v = View.from_core<Empty>(ViewCore.new_ssr(4096u64))
+pub fn page(head: Head, body: (mut View<()>) -> ()) -> str {
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
     write_page_head(head, mut v.core.ssr.out)
     body(mut v)
-    v.core.ssr.flush_open()
+    ViewCore.flush_ssr(mut v.core)
     v.core.ssr.out.push_str("</body></html>")
     let View { core, routed: _ } = v
-    core.into_ssr_html()
+    ViewCore.into_ssr_html(move core)
 }

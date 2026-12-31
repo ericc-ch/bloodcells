@@ -1,8 +1,9 @@
 /// Runtime-agnostic step-based HTTP worker contract for edge runtimes (Cloudflare Workers).
-/// Pure Blood (`caps: []`): `js/blood-worker.js` encodes a `WorkerReq`, invokes the WASM
-/// handler, and executes the decoded `WorkerAction` (reply, redirect, proxy, asset, fetch).
-namespace web
+/// Pure Blood (`caps: []`): `js/blood-worker.js` encodes a `Request`, invokes the WASM
+/// handler, and executes the decoded `Response` (reply, redirect, proxy, asset, fetch).
+namespace web.worker
 
+@derive(Eq, Show)
 pub struct Header {
     pub name: str
     pub value: str
@@ -16,7 +17,7 @@ pub fn Header.new(name: str, value: str) -> Header {
 /// Line-framed wire format (shared with `js/blood-worker.js`):
 ///   0: method, 1: url, 2: host, 3: path, 4: query, 5: canonical_host,
 ///   6: "1"|"0" (any_host), then `name: value` header lines, an empty line, then raw body.
-pub struct WorkerReq {
+pub struct Request {
     pub method: str
     pub url: str
     pub host: str
@@ -36,7 +37,7 @@ priv fn wrk_take_line(s: str, start: u64) -> (str, u64) {
     (line, next)
 }
 
-pub fn WorkerReq.parse(raw: str) -> WorkerReq {
+pub fn Request.parse(raw: str) -> Request {
     let (method, p0) = wrk_take_line(raw, 0u64)
     let (url, p1) = wrk_take_line(raw, p0)
     let (host, p2) = wrk_take_line(raw, p1)
@@ -65,7 +66,7 @@ pub fn WorkerReq.parse(raw: str) -> WorkerReq {
         }
     }
     let body = if pos < raw.len() { raw[pos..raw.len()].clone() } else { "" }
-    WorkerReq {
+    Request {
         method,
         url,
         host,
@@ -78,9 +79,9 @@ pub fn WorkerReq.parse(raw: str) -> WorkerReq {
     }
 }
 
-pub fn WorkerReq.header(r: WorkerReq, name: str) -> Option<str> {
+pub fn Request.header(r: Request, name: str) -> Option<str> {
     for i in 0..r.headers.len() {
-        if eq_ci(r.headers[i].name, name) {
+        if web.eq_ci(r.headers[i].name, name) {
             return .Some(r.headers[i].value.clone())
         }
     }
@@ -94,7 +95,7 @@ pub fn WorkerReq.header(r: WorkerReq, name: str) -> Option<str> {
 ///   then `H:<name>:<value>` request/action headers, `R:<name>:<value>` response headers,
 ///   a blank line, and the body: raw for `Reply`, base64 for `ReplyBytes`, a chunk for `Stream`.
 /// A `Fetch` resumed with `status == 0` means the JS fetch threw (body holds the message).
-pub enum WorkerAction {
+pub enum Response {
     Reply { status: u16, headers: Vec<Header>, body: str }
     ReplyBytes { status: u16, headers: Vec<Header>, body: Vec<u8> }
     Redirect { status: u16, location: str }
@@ -108,39 +109,39 @@ pub enum WorkerAction {
     Stream { req_id: u32, status: u16, headers: Vec<Header>, chunk: str, delay_ms: u32 }
 }
 
-pub fn WorkerAction.redirect(status: u16, loc: str) -> WorkerAction {
-    WorkerAction.Redirect { status: status, location: loc.clone() }
+pub fn Response.redirect(status: u16, loc: str) -> Response {
+    Response.Redirect { status: status, location: loc.clone() }
 }
 
-pub fn WorkerAction.text(status: u16, body: str) -> WorkerAction {
+pub fn Response.text(status: u16, body: str) -> Response {
     let hs: Vec<Header> = []
     hs.push(Header { name: "content-type", value: "text/plain; charset=utf-8" })
-    WorkerAction.Reply { status: status, headers: move hs, body: body.clone() }
+    Response.Reply { status: status, headers: move hs, body: body.clone() }
 }
 
-pub fn WorkerAction.json(status: u16, body: str) -> WorkerAction {
+pub fn Response.json(status: u16, body: str) -> Response {
     let hs: Vec<Header> = []
     hs.push(Header { name: "content-type", value: "application/json; charset=utf-8" })
-    WorkerAction.Reply { status: status, headers: move hs, body: body.clone() }
+    Response.Reply { status: status, headers: move hs, body: body.clone() }
 }
 
 /// Binary reply (images, fonts, archives).
-pub fn WorkerAction.bytes(status: u16, content_type: str, move body: Vec<u8>) -> WorkerAction {
+pub fn Response.bytes(status: u16, content_type: str, move body: Vec<u8>) -> Response {
     let hs: Vec<Header> = []
     hs.push(Header.new("content-type", content_type))
-    WorkerAction.ReplyBytes { status: status, headers: move hs, body: move body }
+    Response.ReplyBytes { status: status, headers: move hs, body: move body }
 }
 
 /// One step of a `text/event-stream` response; `events` holds complete SSE frames.
-pub fn WorkerAction.sse(req_id: u32, events: str, delay_ms: u32) -> WorkerAction {
+pub fn Response.sse(req_id: u32, events: str, delay_ms: u32) -> Response {
     let hs: Vec<Header> = []
     hs.push(Header { name: "content-type", value: "text/event-stream" })
     hs.push(Header { name: "cache-control", value: "no-cache" })
-    WorkerAction.Stream { req_id: req_id, status: 200u16, headers: move hs, chunk: events.clone(), delay_ms: delay_ms }
+    Response.Stream { req_id: req_id, status: 200u16, headers: move hs, chunk: events.clone(), delay_ms: delay_ms }
 }
 
-pub fn WorkerAction.asset_with(move headers: Vec<Header>, noindex: bool) -> WorkerAction {
-    WorkerAction.Asset { headers: move headers, cache_immutable_if_v: true, noindex: noindex }
+pub fn Response.asset_with(move headers: Vec<Header>, noindex: bool) -> Response {
+    Response.Asset { headers: move headers, cache_immutable_if_v: true, noindex: noindex }
 }
 
 priv fn wrk_push_single_line(mut out: std.bytes.Bytes, s: str, allow_space: bool) {
@@ -167,7 +168,7 @@ priv fn wrk_push_hdrs(mut out: std.bytes.Bytes, tag: str, headers: [Header]) {
     }
 }
 
-pub fn WorkerAction.encode(a: WorkerAction) -> str {
+pub fn Response.encode(a: Response) -> str {
     let out = std.bytes.Bytes.new()
     match a {
         .Reply { status, headers, body } => {
@@ -243,15 +244,15 @@ pub fn WorkerAction.encode(a: WorkerAction) -> str {
 }
 
 /// Encodes `a` into `out`; returns total length needed. Writes only when `out` fits.
-pub fn WorkerAction.write_into(a: WorkerAction, mut out: [u8]) -> u32 {
-    let enc = WorkerAction.encode(a)
+pub fn Response.write_into(a: Response, mut out: [u8]) -> u32 {
+    let enc = Response.encode(a)
     let n = enc.len()
     if out.len() >= n { let _ = std.slice.copy_bytes(mut out, enc) }
     n.to_u32()
 }
 
 /// Encodes raw bytes as standard RFC 4648 base64.
-pub fn base64_encode(data: [u8]) -> str {
+priv fn base64_encode(data: [u8]) -> str {
     let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     let n = data.len()
     let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)

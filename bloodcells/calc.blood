@@ -70,7 +70,7 @@ pub struct RangeRect {
 
 pub struct CalcSheet {
     pub total_row: u32
-    pub key_to_slot: web.U64Map
+    pub key_to_slot: U64Map
     // Per-slot dense parallel arrays (1 primitive each, zero per-cell inner Vecs!)
     pub keys: Vec<u64>
     pub kinds: Vec<u8>
@@ -120,7 +120,7 @@ pub struct CalcSheet {
 priv fn CalcSheet.new() -> CalcSheet {
     CalcSheet {
         total_row: 0u32,
-        key_to_slot: web.U64Map.new(),
+        key_to_slot: U64Map.new(),
         keys: [],
         kinds: [],
         num_vals: [],
@@ -2500,7 +2500,7 @@ pub fn bc_calc(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
     let .Some(sh) = std.hot.try_box_take<CalcSheet>(h) else { return 0u64 }
 
     if op == OP_READ {
-        let n = web.copy_last_out(sh.last_out, mut out)
+        let n = bc_copy_out(sh.last_out, mut out)
         if n <= out.len() { sh.last_out = [] }
         let _ = std.hot.try_box_put<CalcSheet>(h, move sh)
         return n
@@ -2526,7 +2526,7 @@ pub fn bc_calc(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
         sh.last_out = []
     }
 
-    let n = web.copy_last_out(sh.last_out, mut out)
+    let n = bc_copy_out(sh.last_out, mut out)
     if n <= out.len() { sh.last_out = [] }
     let _ = std.hot.try_box_put<CalcSheet>(h, move sh)
     n

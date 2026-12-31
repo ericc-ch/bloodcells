@@ -1,0 +1,300 @@
+/// Bloodcells pure-Blood sync & E2EE framing module (`bc_sync`), modeled on `anomalyco/bleed`.
+///
+/// Compiled directly into `public/bloodcells.wasm` alongside `bw_call` and `bc_calc` (zero extra
+/// `.wasm` files, zero JS dependencies, zero WASM imports).
+///
+/// Operations (`bc_sync(op, h, arg, input, mut out) -> u64`):
+///   1  DERIVE_ROOM   — 32-byte key -> "<room_id>\x1f<cap_hex>" (SHA-256 domain-separated)
+///   2  VERIFY_CAP    — "<room_id>\x1f<cap_hex>" -> [1] or [0] (constant-time verify)
+///   3  DEFLATE_B64   — raw bytes -> "bcz1_<base64url(deflate(raw))>"
+///   4  INFLATE_B64   — "bcz1_<base64url>" -> raw bytes (2 MiB zip-bomb guard)
+///   5  PACK_AAD      — sender_peer:u64 LE | kind:u8 | room_id -> BCER AAD
+///   6  PACK_FRAME    — sender_peer:u64 LE | kind:u8 | iv:12B | ciphertext -> BCER frame
+///   7  UNPACK_FRAME  — BCER frame -> sender_peer:u64 LE | kind:u8 | iv:12B | ciphertext
+///   8  PACK_BCR2     — epoch:u64 LE | seq:u64 LE | inner -> BCR2 envelope
+///   9  UNPACK_BCR2   — BCR2 envelope -> epoch:u64 LE | seq:u64 LE | inner
+///   10 PEER_COLOR    — peer_id:u64 LE -> "#rrggbb" (8-color WCAG-AA palette)
+///   11 DEFLATE_RAW   — raw bytes -> "BCZ1" | orig_len:u32 LE | deflate(raw)
+///   12 INFLATE_RAW   — BCZ1 bytes -> raw bytes (2 MiB cap)
+///   13 READ_OVERFLOW — copy stashed overflow output from previous call
+namespace bloodcells
+
+const SYNC_OP_DERIVE_ROOM: u32 = 1u32
+const SYNC_OP_VERIFY_CAP: u32 = 2u32
+const SYNC_OP_DEFLATE_B64: u32 = 3u32
+const SYNC_OP_INFLATE_B64: u32 = 4u32
+const SYNC_OP_PACK_AAD: u32 = 5u32
+const SYNC_OP_PACK_FRAME: u32 = 6u32
+const SYNC_OP_UNPACK_FRAME: u32 = 7u32
+const SYNC_OP_PACK_BCR2: u32 = 8u32
+const SYNC_OP_UNPACK_BCR2: u32 = 9u32
+const SYNC_OP_PEER_COLOR: u32 = 10u32
+const SYNC_OP_DEFLATE_RAW: u32 = 11u32
+const SYNC_OP_INFLATE_RAW: u32 = 12u32
+const SYNC_OP_READ: u32 = 13u32
+const SYNC_OP_INIT: u32 = 14u32
+const SYNC_OP_CLOSE: u32 = 15u32
+
+const SYNC_RELAY_SYNC: u8 = 1u8
+const SYNC_RELAY_SIGNAL: u8 = 2u8
+const SYNC_RELAY_CURSOR: u8 = 3u8
+
+const SYNC_BCER_HDR_LEN: u64 = 13u64
+const SYNC_BCER_IV_LEN: u64 = 12u64
+const SYNC_BCER_MIN_LEN: u64 = 41u64
+const SYNC_BCR2_HDR_LEN: u64 = 20u64
+const SYNC_BCZ1_HDR_LEN: u64 = 8u64
+const SYNC_ROOM_ID_BYTES: u64 = 16u64
+const SYNC_MAX_INFLATE_BYTES: u64 = 2_097_152u64
+
+struct SyncBuf {
+    pub last_out: Vec<u8> = []
+}
+
+priv fn sync_is_valid_kind(k: u8) -> bool {
+    k == SYNC_RELAY_SYNC || k == SYNC_RELAY_SIGNAL || k == SYNC_RELAY_CURSOR
+}
+
+priv fn sync_is_b64url(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn sync_is_valid_room_id(s: str) -> bool {
+    if s.len() < 16u64 || s.len() > 64u64 { return false }
+    let bs = std.bytes.of_str(s)
+    for i in 0u64..bs.len() {
+        if !sync_is_b64url(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn sync_derive_cap_hex(key_bytes: [u8]) -> str {
+    let prefix = "bloodcells-relay-cap-v1:"
+    let buf: Vec<u8> = Vec.with_capacity_u8(prefix.len() + key_bytes.len())
+    buf.push_str(prefix)
+    buf.push_bytes(key_bytes)
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+}
+
+priv fn sync_derive_room_id(cap_hex: str) -> str {
+    let prefix = "bloodcells-room-id-v1:"
+    let buf: Vec<u8> = Vec.with_capacity_u8(prefix.len() + cap_hex.len())
+    buf.push_str(prefix)
+    buf.push_str(cap_hex)
+    let digest = std.crypto.sha256(buf.view_of())
+    std.enc.base64_str(digest[0u64..SYNC_ROOM_ID_BYTES], .UrlNoPad)
+}
+
+priv fn sync_verify_cap(room_id: str, cap_hex: str) -> bool {
+    if !sync_is_valid_room_id(room_id) || cap_hex.len() != 64u64 { return false }
+    let cb = std.bytes.of_str(cap_hex)
+    for i in 0u64..cb.len() {
+        let ch = cb[i]
+        let ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+        if !ok { return false }
+    }
+    let expected = sync_derive_room_id(cap_hex)
+    if expected.len() != room_id.len() { return false }
+    std.crypto.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(room_id))
+}
+
+priv fn sync_push_bcer_hdr(mut out: Vec<u8>, sender_peer: u64, kind: u8) {
+    out.push_byte('B')
+    out.push_byte('C')
+    out.push_byte('E')
+    out.push_byte('R')
+    out.push_u64_le(sender_peer)
+    out.push_byte(kind)
+}
+
+priv fn sync_peer_color(peer: u64) -> str {
+    let idx = std.hash.mix64(peer) % 8u64
+    match idx {
+        0u64 => "#2f6fd6", // cobalt
+        1u64 => "#0f7f45", // emerald
+        2u64 => "#c2188f", // magenta
+        3u64 => "#b85207", // amber
+        4u64 => "#087691", // teal
+        5u64 => "#5f6f86", // slate
+        6u64 => "#4b48c7", // indigo
+        _ => "#556e14",    // olive
+    }
+}
+
+priv fn sync_load_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn sync_load_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = sync_load_u32_le(b, off).to_u64()
+    let hi = sync_load_u32_le(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn sync_compute(op: u32, input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if op == SYNC_OP_DERIVE_ROOM {
+        if input.len() != 32u64 { return move out }
+        let cap = sync_derive_cap_hex(input)
+        let rid = sync_derive_room_id(cap)
+        out.push_str(rid)
+        out.push_byte(0x1fu8)
+        out.push_str(cap)
+        return move out
+    }
+    if op == SYNC_OP_VERIFY_CAP {
+        let .Ok(s) = (try std.bytes.to_str(input)) else {
+            out.push_byte(0u8)
+            return move out
+        }
+        let parts = s.split("\x1f")
+        let ok = parts.len() == 2u64 && sync_verify_cap(parts[0], parts[1])
+        out.push_byte(if ok { 1u8 } else { 0u8 })
+        return move out
+    }
+    if op == SYNC_OP_DEFLATE_B64 {
+        let comp = std.compress.deflate.deflate_level(input, 6u8)
+        let b64 = std.enc.base64_str(comp.view_of(), .UrlNoPad)
+        out.push_str("bcz1_")
+        out.push_str(b64)
+        return move out
+    }
+    if op == SYNC_OP_INFLATE_B64 {
+        let .Ok(s) = (try std.bytes.to_str(input)) else { return move out }
+        let trimmed = s.trim()
+        if !trimmed.starts_with("bcz1_") { return move out }
+        let body = trimmed[5u64..trimmed.len()]
+        if body.len() == 0u64 || body.len() % 4u64 == 1u64 { return move out }
+        let .Ok(comp) = (try std.enc.base64_decode_vec(body, .UrlNoPad)) else { return move out }
+        let .Ok(raw) = (try std.compress.deflate.inflate_raw(comp.view_of(), SYNC_MAX_INFLATE_BYTES)) else { return move out }
+        return move raw
+    }
+    if op == SYNC_OP_PACK_AAD {
+        if input.len() < 9u64 { return move out }
+        let peer = sync_load_u64_le(input, 0u64)
+        let kind = input[8u64]
+        if !sync_is_valid_kind(kind) { return move out }
+        let room_id = input[9u64..input.len()]
+        let buf: Vec<u8> = Vec.with_capacity_u8(SYNC_BCER_HDR_LEN + room_id.len())
+        sync_push_bcer_hdr(mut buf, peer, kind)
+        buf.push_bytes(room_id)
+        return move buf
+    }
+    if op == SYNC_OP_PACK_FRAME {
+        if input.len() < 21u64 { return move out }
+        let peer = sync_load_u64_le(input, 0u64)
+        let kind = input[8u64]
+        if !sync_is_valid_kind(kind) { return move out }
+        let iv = input[9u64..21u64]
+        let ct = input[21u64..input.len()]
+        let buf: Vec<u8> = Vec.with_capacity_u8(SYNC_BCER_HDR_LEN + SYNC_BCER_IV_LEN + ct.len())
+        sync_push_bcer_hdr(mut buf, peer, kind)
+        buf.push_bytes(iv)
+        buf.push_bytes(ct)
+        return move buf
+    }
+    if op == SYNC_OP_UNPACK_FRAME {
+        if input.len() < SYNC_BCER_MIN_LEN { return move out }
+        if input[0u64] != 'B' || input[1u64] != 'C' || input[2u64] != 'E' || input[3u64] != 'R' {
+            return move out
+        }
+        let kind = input[12u64]
+        if !sync_is_valid_kind(kind) { return move out }
+        let peer = sync_load_u64_le(input, 4u64)
+        let buf: Vec<u8> = Vec.with_capacity_u8(9u64 + (input.len() - SYNC_BCER_HDR_LEN))
+        buf.push_u64_le(peer)
+        buf.push_byte(kind)
+        buf.push_bytes(input[SYNC_BCER_HDR_LEN..input.len()])
+        return move buf
+    }
+    if op == SYNC_OP_PACK_BCR2 {
+        if input.len() < 16u64 { return move out }
+        let epoch = sync_load_u64_le(input, 0u64)
+        let seq = sync_load_u64_le(input, 8u64)
+        if epoch == 0u64 || seq == 0u64 { return move out }
+        let inner = input[16u64..input.len()]
+        let buf: Vec<u8> = Vec.with_capacity_u8(SYNC_BCR2_HDR_LEN + inner.len())
+        buf.push_byte('B')
+        buf.push_byte('C')
+        buf.push_byte('R')
+        buf.push_byte('2')
+        buf.push_u64_le(epoch)
+        buf.push_u64_le(seq)
+        buf.push_bytes(inner)
+        return move buf
+    }
+    if op == SYNC_OP_UNPACK_BCR2 {
+        if input.len() < SYNC_BCR2_HDR_LEN { return move out }
+        if input[0u64] != 'B' || input[1u64] != 'C' || input[2u64] != 'R' || input[3u64] != '2' {
+            return move out
+        }
+        let epoch = sync_load_u64_le(input, 4u64)
+        let seq = sync_load_u64_le(input, 12u64)
+        if epoch == 0u64 || seq == 0u64 { return move out }
+        let inner = input[SYNC_BCR2_HDR_LEN..input.len()]
+        let buf: Vec<u8> = Vec.with_capacity_u8(16u64 + inner.len())
+        buf.push_u64_le(epoch)
+        buf.push_u64_le(seq)
+        buf.push_bytes(inner)
+        return move buf
+    }
+    if op == SYNC_OP_PEER_COLOR {
+        if input.len() < 8u64 { return move out }
+        let peer = sync_load_u64_le(input, 0u64)
+        out.push_str(sync_peer_color(peer))
+        return move out
+    }
+    if op == SYNC_OP_DEFLATE_RAW {
+        let comp = std.compress.deflate.deflate_level(input, 6u8)
+        let buf: Vec<u8> = Vec.with_capacity_u8(SYNC_BCZ1_HDR_LEN + comp.len())
+        buf.push_byte('B')
+        buf.push_byte('C')
+        buf.push_byte('Z')
+        buf.push_byte('1')
+        buf.push_u32_le(input.len().to_u32())
+        buf.push_bytes(comp.view_of())
+        return move buf
+    }
+    if op == SYNC_OP_INFLATE_RAW {
+        if input.len() < SYNC_BCZ1_HDR_LEN { return move out }
+        if input[0u64] != 'B' || input[1u64] != 'C' || input[2u64] != 'Z' || input[3u64] != '1' {
+            return move out
+        }
+        let orig_len = sync_load_u32_le(input, 4u64).to_u64()
+        if orig_len > SYNC_MAX_INFLATE_BYTES { return move out }
+        let body = input[SYNC_BCZ1_HDR_LEN..input.len()]
+        let .Ok(raw) = (try std.compress.deflate.inflate_raw(body, SYNC_MAX_INFLATE_BYTES)) else { return move out }
+        return move raw
+    }
+    move out
+}
+
+@export("bc_sync")
+pub fn bc_sync(op: u32, h: u64, _arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    if op == SYNC_OP_INIT {
+        return std.hot.box_new(SyncBuf {})
+    }
+    if op == SYNC_OP_CLOSE {
+        let _ = std.hot.try_box_drop<SyncBuf>(h)
+        return 0u64
+    }
+    if op == SYNC_OP_READ {
+        let .Some(sb) = std.hot.try_box_take<SyncBuf>(h) else { return 0u64 }
+        let n = bc_copy_out(sb.last_out, mut out)
+        if n <= out.len() { sb.last_out = [] }
+        let _ = std.hot.try_box_put<SyncBuf>(h, move sb)
+        return n
+    }
+    let res = sync_compute(op, input)
+    let n = bc_copy_out(res, mut out)
+    if n > out.len() && h != 0u64 {
+        if std.hot.try_box_take<SyncBuf>(h) is .Some(sb) {
+            sb.last_out = move res
+            let _ = std.hot.try_box_put<SyncBuf>(h, move sb)
+        }
+    }
+    n
+}

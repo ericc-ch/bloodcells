@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
+import WebSocket from "ws";
 
 const BASE_URL = process.env.E2E_URL || "http://127.0.0.1:3000/";
 const CHROME_PATH =
@@ -1328,6 +1329,295 @@ async function main() {
         assert.deepEqual(pageErrors, []);
       } finally {
         await context.close();
+      }
+    });
+
+    // 20. Accessibility (a11y): blood-web ARIA, <canvas> live-region announcer, modal inert + Escape, context menu keyboard nav & DOM grid roles
+    await runCase("20. Accessibility: ARIA roles/states, <canvas> live announcer, modal inert + Esc & keyboard nav", async () => {
+      const { context, page, consoleErrors, pageErrors } = await openFreshPage(browser);
+      try {
+        // 1. Core blood-web ARIA roles, live regions outside .bc-workspace, and <canvas> fallback node
+        const initialA11y = await page.evaluate(() => {
+          const canvas = document.getElementById("bc-grid-canvas");
+          const polite = document.getElementById("bc-a11y-polite");
+          const assertive = document.getElementById("bc-a11y-assertive");
+          const workspace = document.querySelector(".bc-workspace");
+          const activeCellFallback = document.getElementById("bc-a11y-active-cell");
+          return {
+            menubar: document.querySelector(".bc-menus")?.getAttribute("role"),
+            toolbar: document.querySelector(".bc-toolbar")?.getAttribute("role"),
+            tablist: document.querySelector(".bc-tabs")?.getAttribute("role"),
+            activeTabSelected: document.querySelector('.bc-tab.is-active')?.getAttribute("aria-selected"),
+            inactiveTabSelected: document.querySelector('.bc-tab:not(.is-active)')?.getAttribute("aria-selected"),
+            canvasRole: canvas?.getAttribute("role"),
+            canvasTabIndex: canvas?.getAttribute("tabindex"),
+            canvasActiveDesc: canvas?.getAttribute("aria-activedescendant"),
+            fallbackRole: activeCellFallback?.getAttribute("role"),
+            fallbackText: activeCellFallback?.textContent,
+            politeLive: polite?.getAttribute("aria-live"),
+            politeOutsideWorkspace: !!polite && !!workspace && !workspace.contains(polite),
+            assertiveLive: assertive?.getAttribute("aria-live"),
+            assertiveOutsideWorkspace: !!assertive && !!workspace && !workspace.contains(assertive),
+          };
+        });
+        assert.equal(initialA11y.menubar, "menubar");
+        assert.equal(initialA11y.toolbar, "toolbar");
+        assert.equal(initialA11y.tablist, "tablist");
+        assert.equal(initialA11y.activeTabSelected, "true");
+        assert.equal(initialA11y.inactiveTabSelected, "false");
+        assert.equal(initialA11y.canvasRole, "grid");
+        assert.equal(initialA11y.canvasTabIndex, "0");
+        assert.equal(initialA11y.canvasActiveDesc, "bc-a11y-active-cell");
+        assert.equal(initialA11y.fallbackRole, "gridcell");
+        assert.match(initialA11y.fallbackText, /Q4_Metrics, E2, \$5,184\.00/);
+        assert.equal(initialA11y.politeLive, "polite");
+        assert.equal(initialA11y.politeOutsideWorkspace, true);
+        assert.equal(initialA11y.assertiveLive, "assertive");
+        assert.equal(initialA11y.assertiveOutsideWorkspace, true);
+
+        // 2. Clicking a cell focuses #bc-grid-canvas, and ArrowDown updates the polite live announcer
+        await clickCell(page, "B2");
+        const focusedAfterClick = await page.evaluate(() => document.activeElement?.id);
+        assert.equal(focusedAfterClick, "bc-grid-canvas");
+        await page.waitForFunction(
+          () => document.getElementById("bc-a11y-polite")?.textContent?.includes("B2, 48"),
+          null,
+          { timeout: 5000 },
+        );
+        await page.keyboard.press("ArrowDown");
+        await page.waitForFunction(
+          () => document.getElementById("bc-a11y-polite")?.textContent?.includes("B3, 120"),
+          null,
+          { timeout: 5000 },
+        );
+
+        // 3. Toolbar aria-pressed toggle + menubar aria-expanded + Escape closes menu via blood-web shortcut
+        await page.click('button[aria-label="Bold"]');
+        assert.equal(await page.getAttribute('button[aria-label="Bold"]', "aria-pressed"), "true");
+        await page.click('.bc-menu-btn:has-text("File")');
+        assert.equal(await page.getAttribute('.bc-menu-btn:has-text("File")', "aria-expanded"), "true");
+        assert.equal(await page.getAttribute(".bc-menu-drop", "role"), "menu");
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => !document.querySelector(".bc-menu-drop"), null, { timeout: 5000 });
+        assert.equal(await page.getAttribute('.bc-menu-btn:has-text("File")', "aria-expanded"), "false");
+
+        // 4. Share modal sets role="dialog", aria-modal="true", inert on .bc-workspace, and Escape closes it
+        await page.click(".bc-share-btn");
+        await page.waitForSelector('.bc-modal[role="dialog"]');
+        const modalA11y = await page.evaluate(() => ({
+          modal: document.querySelector(".bc-modal")?.getAttribute("aria-modal"),
+          workspaceInert: document.querySelector(".bc-workspace")?.hasAttribute("inert"),
+        }));
+        assert.deepEqual(modalA11y, { modal: "true", workspaceInert: true });
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => !document.querySelector(".bc-modal"), null, { timeout: 5000 });
+        const inertAfterClose = await page.evaluate(() => document.querySelector(".bc-workspace")?.hasAttribute("inert"));
+        assert.equal(inertAfterClose, false);
+
+        // 5. Context menu keyboard navigation (focus enters menu, ArrowDown moves, Escape restores canvas focus)
+        await clickCell(page, "B2");
+        await clickCell(page, "B2", { button: "right" });
+        await page.waitForSelector('.bc-ctx-menu[role="menu"]');
+        const firstCtxItem = await page.evaluate(() => document.activeElement?.getAttribute("data-ctx-action"));
+        assert.equal(firstCtxItem, "cut");
+        await page.keyboard.press("ArrowDown");
+        const secondCtxItem = await page.evaluate(() => document.activeElement?.getAttribute("data-ctx-action"));
+        assert.equal(secondCtxItem, "copy");
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => !document.querySelector(".bc-ctx-menu"), null, { timeout: 5000 });
+        const restoredFocus = await page.evaluate(() => document.activeElement?.id);
+        assert.equal(restoredFocus, "bc-grid-canvas");
+
+        // 6. Assertive live alert & alertdialog popovers on #CYCLE! / #NO_EXCEL
+        await page.click('.bc-menu-btn:has-text("View")');
+        await page.click('.bc-menu-item:has-text("Errors & Fill Handle")');
+        await page.waitForSelector('.bc-popover.is-cycle[role="alertdialog"]');
+        await page.waitForSelector('.bc-popover.is-excel[role="alertdialog"]');
+        await page.waitForFunction(
+          () => document.getElementById("bc-a11y-assertive")?.textContent?.includes("#CYCLE!"),
+          null,
+          { timeout: 5000 },
+        );
+        await clickCell(page, "E3");
+        assert.equal(await page.getAttribute("#bc-formula-input", "aria-invalid"), "true");
+
+        // 7. Keyed DOM renderer exposes full semantic grid roles
+        await switchRenderer(page, "dom");
+        const domRoles = await page.evaluate(() => ({
+          grid: document.getElementById("bc-grid-layer")?.getAttribute("role"),
+          colHdr: document.querySelector(".bc-col-hdr")?.getAttribute("role"),
+          rowHdr: document.querySelector(".bc-row-hdr")?.getAttribute("role"),
+          cell: document.querySelector('.bc-cell[data-cell="E3"]')?.getAttribute("role"),
+          cellSelected: document.querySelector('.bc-cell[data-cell="E3"]')?.getAttribute("aria-selected"),
+        }));
+        assert.deepEqual(domRoles, {
+          grid: "grid",
+          colHdr: "columnheader",
+          rowHdr: "rowheader",
+          cell: "gridcell",
+          cellSelected: "true",
+        });
+
+        assert.deepEqual(consoleErrors, []);
+        assert.deepEqual(pageErrors, []);
+      } finally {
+        await context.close();
+      }
+    });
+
+    await runCase("21. Real 2-browser E2EE multiplayer (room auth, BCER sync, WASM recalc, presence, per-peer undo)", async () => {
+      const a = await openFreshPage(browser);
+      const b = await openFreshPage(browser);
+      const capturedWsFrames = [];
+      try {
+        // Track outgoing WS binary frames on Tab A to confirm zero plaintext crosses the relay
+        a.page.on("websocket", (ws) => {
+          ws.on("framesent", (ev) => {
+            if (Buffer.isBuffer(ev.payload)) capturedWsFrames.push(ev.payload);
+          });
+        });
+
+        // 1. Alice starts an E2EE live room via the Share modal
+        await a.page.click(".bc-share-btn");
+        await a.page.waitForSelector('.bc-modal[role="dialog"]');
+        await a.page.fill("#bc-share-name-input", "Alice");
+        await a.page.click('button:has-text("Start live room")');
+        await a.page.waitForFunction(
+          () => location.hash.includes("room=") && location.hash.includes("key=") && window.__bloodcells?.collab?.status === "connected",
+          null,
+          { timeout: 10000 },
+        );
+        const roomUrl = a.page.url();
+        const roomId = await a.page.evaluate(() => window.__bloodcells.collab.roomId);
+        assert.ok(roomId && roomId.length >= 16, `Expected derived roomId, got ${roomId}`);
+        await a.page.keyboard.press("Escape");
+
+        // 2. Unauthorized WebSocket client with a bogus capability must be rejected (1008)
+        const wsUrl = roomUrl.replace(/^http/, "ws").split("#")[0] + `ws/room/${encodeURIComponent(roomId)}`;
+        const rejectCode = await new Promise((resolve, reject) => {
+          const sock = new WebSocket(wsUrl);
+          const timer = setTimeout(() => { sock.terminate(); reject(new Error("Auth reject timed out")); }, 5000);
+          sock.on("open", () => {
+            sock.send(JSON.stringify({ type: "auth", cap: "0".repeat(64) }));
+          });
+          sock.on("close", (code) => {
+            clearTimeout(timer);
+            resolve(code);
+          });
+          sock.on("error", () => {});
+        });
+        assert.equal(rejectCode, 1008, `Expected WS close code 1008 for bogus cap, got ${rejectCode}`);
+
+        // 3. Bob joins the exact same room link in a separate browser context
+        await b.page.goto(roomUrl, { waitUntil: "domcontentloaded" });
+        await b.page.waitForSelector('#app[data-bw-hydrated="1"]', { timeout: 10000 });
+        await b.page.waitForFunction(
+          () => window.__bloodcells?.collab?.status === "connected" && window.__bloodcells?.collab?.peers?.size >= 1,
+          null,
+          { timeout: 10000 },
+        );
+        await b.page.click(".bc-share-btn");
+        await b.page.waitForSelector("#bc-share-name-input");
+        await b.page.fill("#bc-share-name-input", "Bob");
+        await b.page.keyboard.press("Escape");
+
+        await a.page.waitForFunction(
+          () => Array.from(window.__bloodcells.collab.peers.values()).some((p) => p.name === "Bob"),
+          null,
+          { timeout: 10000 },
+        );
+
+        // 4. Alice edits B2 -> 100; Bob receives encrypted frame and recalculates E2 locally in Blood WASM
+        await dblClickCell(a.page, "B2");
+        await a.page.keyboard.press("Control+A");
+        await a.page.keyboard.type("100");
+        await a.page.keyboard.press("Enter");
+        await waitCellText(a.page, "E2", "$10,800.00", 8000);
+        await waitCellText(b.page, "B2", "100", 8000);
+        await waitCellText(b.page, "E2", "$10,800.00", 8000);
+
+        // 5. Remote cursor presence: Alice moves to F5, Bob sees Alice's presence record & header dot
+        await clickCell(a.page, "F5");
+        await b.page.waitForFunction(
+          () => Array.from(window.__bloodcells.collab.peers.values()).some((p) => p.name === "Alice" && p.activeCell === "F5"),
+          null,
+          { timeout: 8000 },
+        );
+        const bobPeerDot = await b.page.evaluate(() => document.querySelector(".bc-peer-dot")?.textContent);
+        assert.equal(bobPeerDot, "A");
+
+        // 6. Per-peer delta undo isolation: Alice edits A2, Bob edits A3, Alice undoes -> A2 reverts, A3 stays!
+        await dblClickCell(a.page, "A2");
+        await a.page.keyboard.press("Control+A");
+        await a.page.keyboard.type("AliceSecret");
+        await a.page.keyboard.press("Enter");
+        await waitCellText(b.page, "A2", "AliceSecret", 8000);
+
+        await dblClickCell(b.page, "A3");
+        await b.page.keyboard.press("Control+A");
+        await b.page.keyboard.type("BobKeepMe");
+        await b.page.keyboard.press("Enter");
+        await waitCellText(a.page, "A3", "BobKeepMe", 8000);
+
+        await a.page.evaluate(() => window.__bloodcells.undo());
+        await waitCellText(a.page, "A2", "Northstar Labs", 8000);
+        await waitCellText(b.page, "A2", "Northstar Labs", 8000);
+        assert.equal(await cellText(a.page, "A3"), "BobKeepMe");
+        assert.equal(await cellText(b.page, "A3"), "BobKeepMe");
+
+        // 7. Verify relay bytes were encrypted BCER frames with zero plaintext leakage
+        const health = await (await fetch(`${BASE_URL}api/health`)).json();
+        assert.ok(health.ok && health.bytesRelayed > 0, `Expected bytesRelayed > 0, got ${JSON.stringify(health)}`);
+        assert.ok(capturedWsFrames.length > 0, "Expected binary WS frames sent from Tab A");
+        for (const buf of capturedWsFrames) {
+          assert.equal(buf.subarray(0, 4).toString("ascii"), "BCER", "Relay frame must have BCER magic");
+          const asText = buf.toString("latin1");
+          assert.equal(asText.includes("AliceSecret"), false, "Plaintext leaked in relayed WS frame");
+          assert.equal(asText.includes("10800"), false, "Computed value leaked in relayed WS frame");
+        }
+
+        // Leave room cleanly in both tabs
+        await a.page.click(".bc-share-btn");
+        await a.page.click('button:has-text("Leave")');
+        await b.page.click(".bc-share-btn");
+        await b.page.click('button:has-text("Leave")');
+
+        assert.deepEqual(a.consoleErrors, []);
+        assert.deepEqual(a.pageErrors, []);
+        assert.deepEqual(b.consoleErrors, []);
+        assert.deepEqual(b.pageErrors, []);
+      } finally {
+        await a.context.close();
+        await b.context.close();
+      }
+    });
+
+    await runCase("22. Zero-server #s=bcz1_ DEFLATE snapshot link via pure-Blood bc_sync", async () => {
+      const a = await openFreshPage(browser);
+      const b = await openFreshPage(browser);
+      try {
+        await dblClickCell(a.page, "A2");
+        await a.page.keyboard.press("Control+A");
+        await a.page.keyboard.type("SnapCorp");
+        await a.page.keyboard.press("Enter");
+        await waitCellText(a.page, "A2", "SnapCorp", 5000);
+
+        const snapLink = await a.page.evaluate(() => window.__bloodcells.collab.encodeSnapshotLink());
+        assert.ok(snapLink.includes("#s=bcz1_"), `Expected #s=bcz1_ fragment, got ${snapLink.slice(0, 80)}`);
+
+        await b.page.goto(snapLink, { waitUntil: "domcontentloaded" });
+        await b.page.waitForSelector('#app[data-bw-hydrated="1"]', { timeout: 10000 });
+        await waitCellText(b.page, "A2", "SnapCorp", 8000);
+        const statusB = await b.page.evaluate(() => window.__bloodcells.collab.status);
+        assert.equal(statusB, "local", "Snapshot link should load purely client-side with zero room connection");
+
+        assert.deepEqual(a.consoleErrors, []);
+        assert.deepEqual(b.consoleErrors, []);
+        assert.deepEqual(a.pageErrors, []);
+        assert.deepEqual(b.pageErrors, []);
+      } finally {
+        await a.context.close();
+        await b.context.close();
       }
     });
   } finally {

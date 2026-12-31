@@ -7,20 +7,20 @@
 /// `Cmds.canvas2d` (`OP_CMD_CAP`), `#bc-sync-input`, and `#bc-grid-sync-input`.
 namespace bloodcells
 
-@derive(Eq, Show, Default, web.Wire)
+@derive(Eq, Show, Default)
 pub struct SheetTab {
     pub id: str = ""
     pub name: str = ""
 }
 
-@derive(Eq, Show, Default, web.Wire)
+@derive(Eq, Show, Default)
 pub struct GridCol {
     pub letter: str = ""
     pub style: str = ""
     pub active: bool = false
 }
 
-@derive(Eq, Show, Default, web.Wire)
+@derive(Eq, Show, Default)
 pub struct GridCell {
     pub key: str = ""
     pub cls: str = ""
@@ -30,7 +30,7 @@ pub struct GridCell {
     pub has_knob: bool = false
 }
 
-@derive(Eq, Show, Default, web.Wire)
+@derive(Eq, Show, Default)
 pub struct GridRow {
     pub row_num: str = ""
     pub cls: str = ""
@@ -39,7 +39,7 @@ pub struct GridRow {
     pub cells: Vec<GridCell> = []
 }
 
-@derive(Eq, Show, Default, web.Wire)
+@derive(Eq, Show, Default)
 pub struct GridState {
     pub spacer_style: str = "width: 1276px; height: 732px"
     pub layer_style: str = "transform-origin: top left"
@@ -90,7 +90,7 @@ priv fn empty_grid() -> GridState {
     }
 }
 
-@derive(Eq, Show, Default, web.Wire)
+@derive(Eq, Show, Default)
 pub struct State {
     pub doc_name: str = "q4_saas_metrics.csv"
     pub row_label: str = "10 rows"
@@ -117,6 +117,18 @@ pub struct State {
     pub toast: str = ""
     pub sync_buf: str = ""
     pub grid_sync_buf: str = ""
+    pub a11y_announce: str = "Q4_Metrics, E2, $5,184.00, formula"
+    pub a11y_alert: str = ""
+    pub room_status: str = "local"
+    pub room_id: str = ""
+    pub peer_count: str = "0"
+    pub peer_avatars: str = ""
+    pub peer_list: str = ""
+    pub peer_tabs: str = ""
+    pub display_name: str = ""
+    pub share_link: str = ""
+    pub snapshot_copied: bool = false
+    pub editing_name: bool = false
     pub grid: GridState = empty_grid()
 }
 
@@ -133,13 +145,19 @@ pub enum Msg {
     FormulaBlur
     ToggleShare
     CopyShare
+    StartRoom
+    CopySnapshot
+    LeaveRoom
+    DisplayNameInput(str)
+    DisplayNameFocus
+    DisplayNameBlur
     CloseShare
     SyncFromEngine(str)
     SyncGrid(str)
     DismissToast
 }
 
-pub fn init(move _p: web.Empty) -> State {
+pub fn init(move _p: ()) -> State {
     State {
         doc_name: "q4_saas_metrics.csv",
         row_label: "10 rows",
@@ -170,12 +188,26 @@ pub fn init(move _p: web.Empty) -> State {
         toast: "",
         sync_buf: "",
         grid_sync_buf: "",
+        a11y_announce: "Q4_Metrics, E2, $5,184.00, formula",
+        a11y_alert: "",
+        room_status: "local",
+        room_id: "",
+        peer_count: "0",
+        peer_avatars: "",
+        peer_list: "",
+        peer_tabs: "",
+        display_name: "",
+        share_link: "",
+        snapshot_copied: false,
+        editing_name: false,
         grid: empty_grid(),
     }
 }
 
 priv fn emit(mut c: web.Cmds<Msg>, payload: str) {
-    c.canvas2d("#bc-grid-host", std.bytes.of_str(payload))
+    let buf: Vec<u8> = []
+    buf.push_str(payload)
+    c.canvas2d("#bc-grid-host", move buf)
 }
 
 pub fn on_mount(mut _s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
@@ -226,6 +258,16 @@ priv fn apply_sync(mut s: State, payload: str) {
     if parts.len() > 16u64 && !parts[16].is_empty() { s.mode = parts[16].clone() }
     if parts.len() > 17u64 { s.toast = parts[17].clone() }
     if parts.len() > 18u64 && !parts[18].is_empty() { s.render_mode = parts[18].clone() }
+    if parts.len() > 19u64 { s.a11y_announce = parts[19].clone() }
+    if parts.len() > 20u64 { s.a11y_alert = parts[20].clone() }
+    if parts.len() > 21u64 && !parts[21].is_empty() { s.room_status = parts[21].clone() }
+    if parts.len() > 22u64 { s.room_id = parts[22].clone() }
+    if parts.len() > 23u64 && !parts[23].is_empty() { s.peer_count = parts[23].clone() }
+    if parts.len() > 24u64 { s.peer_avatars = parts[24].clone() }
+    if parts.len() > 25u64 { s.peer_list = parts[25].clone() }
+    if parts.len() > 26u64 { s.peer_tabs = parts[26].clone() }
+    if parts.len() > 27u64 && !s.editing_name { s.display_name = parts[27].clone() }
+    if parts.len() > 28u64 { s.share_link = parts[28].clone() }
 }
 
 priv fn apply_grid_sync(mut g: GridState, payload: str) {
@@ -573,7 +615,7 @@ priv fn emit_bwc2_grid(g: GridState, mut c: web.Cmds<Msg>) {
     cv.fill_rect(0.0f32, col_hdr_h - 1.0f32, vw, 1.0f32)
 
     let bytes = cv.to_vec()
-    c.canvas2d("#bc-grid-host", bytes)
+    c.canvas2d("#bc-grid-host", move bytes)
 }
 
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
@@ -653,14 +695,50 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.menu_open = ""
             s.share_open = !s.share_open
             s.share_copied = false
+            s.snapshot_copied = false
+            if s.share_open { emit(mut c, "action:share-opened") }
         },
         .CopyShare => {
             s.share_copied = true
+            s.snapshot_copied = false
             emit(mut c, "action:copy-share")
+        },
+        .StartRoom => {
+            s.share_copied = true
+            s.snapshot_copied = false
+            emit(mut c, "action:start-room")
+        },
+        .CopySnapshot => {
+            s.snapshot_copied = true
+            s.share_copied = false
+            emit(mut c, "action:copy-snapshot")
+        },
+        .LeaveRoom => {
+            s.room_status = "local"
+            s.room_id = ""
+            s.peer_count = "0"
+            s.peer_avatars = ""
+            s.peer_list = ""
+            s.peer_tabs = ""
+            s.share_link = ""
+            s.share_copied = false
+            emit(mut c, "action:leave-room")
+        },
+        .DisplayNameInput(val) => {
+            s.display_name = val.clone()
+            emit(mut c, "peer-name:${val}")
+        },
+        .DisplayNameFocus => {
+            s.editing_name = true
+        },
+        .DisplayNameBlur => {
+            s.editing_name = false
         },
         .CloseShare => {
             s.share_open = false
             s.share_copied = false
+            s.snapshot_copied = false
+            s.editing_name = false
         },
         .SyncFromEngine(payload) => {
             apply_sync(mut s, payload)
@@ -682,12 +760,12 @@ priv fn draw_ico(cls: str, mut v: web.View<Msg>) {
 }
 
 priv fn menu_item(label: str, shortcut: str, act: str, mut v: web.View<Msg>) {
-    v.el("button", class: "bc-menu-item") { v =>
+    v.el("button", class: "bc-menu-item", role: "menuitem") { v =>
         v.attr("type", "button")
         v.on_click(.Action(act.clone()))
         v.span(class: "bc-menu-item__label") { v => v.text(label) }
         if !shortcut.is_empty() {
-            v.span(class: "bc-menu-item__kbd") { v => v.text(shortcut) }
+            v.span(class: "bc-menu-item__kbd", decorative: true) { v => v.text(shortcut) }
         }
     }
 }
@@ -695,14 +773,17 @@ priv fn menu_item(label: str, shortcut: str, act: str, mut v: web.View<Msg>) {
 priv fn draw_menu_btn(name: str, open: str, mut v: web.View<Msg>) {
     let is_open = open == name
     let cls = if is_open { "bc-menu-btn is-open" } else { "bc-menu-btn" }
+    let drop_lbl = "${name} menu"
     v.div(class: "bc-menu-wrap") { v =>
-        v.el("button", class: cls) { v =>
+        v.el("button", class: cls, role: "menuitem") { v =>
             v.attr("type", "button")
+            v.aria(.Other("haspopup", "menu"))
+            v.aria(.Expanded(is_open))
             v.on_click(.ToggleMenu(name.clone()))
             v.text(name)
         }
         if is_open {
-            v.div(class: "bc-menu-drop") { v =>
+            v.div(class: "bc-menu-drop", role: "menu", label: drop_lbl) { v =>
                 if name == "File" {
                     menu_item("New empty sheet", "", "mode-import", mut v)
                     menu_item("Load Q4_Metrics sample", "", "mode-main", mut v)
@@ -753,7 +834,7 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
                 v.span(class: "bc-brand__slash") { v => v.text("/") }
                 v.span(class: "bc-brand__doc") { v => v.text(s.doc_name) }
             }
-            v.nav(class: "bc-menus", label: "Workbook menu") { v =>
+            v.nav(class: "bc-menus", role: "menubar", label: "Workbook menu") { v =>
                 draw_menu_btn("File", s.menu_open, mut v)
                 draw_menu_btn("Edit", s.menu_open, mut v)
                 draw_menu_btn("View", s.menu_open, mut v)
@@ -762,9 +843,45 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
             }
         }
         v.div(class: "bc-header__right") { v =>
+            if !s.peer_avatars.is_empty() {
+                v.div(class: "bc-peers", role: "group", label: "Connected collaborators") { v =>
+                    let items = s.peer_avatars.split("\x1e")
+                    for i in 0..items.len() {
+                        let seg = items[i].split("\x1c")
+                        if seg.len() >= 3u64 {
+                            let bg_style = "background:${seg[1]}"
+                            let pkey = "peer-${seg[0]}"
+                            let plabel = seg[2].clone()
+                            let pinit = if seg.len() >= 4u64 { seg[3].clone() } else { "?" }
+                            v.span(key: pkey, class: "bc-peer-dot", title: plabel, label: plabel) { v =>
+                                v.attr("style", bg_style)
+                                v.text(pinit)
+                            }
+                        }
+                    }
+                }
+            }
+            if s.room_status != "local" {
+                let st_cls = "bc-room-ind is-${s.room_status}"
+                let st_lbl = if s.room_status == "connected" {
+                    "${s.peer_count} live"
+                } else if s.room_status == "connecting" {
+                    "Joining…"
+                } else if s.room_status == "reconnecting" {
+                    "Reconnecting…"
+                } else {
+                    "Offline"
+                }
+                v.span(class: st_cls, role: "status") { v =>
+                    v.leaf("span", class: "bc-room-ind__dot", decorative: true)
+                    v.span { v => v.text(st_lbl) }
+                }
+            }
             v.span(class: "bc-row-meta") { v => v.text(s.row_label) }
             v.el("button", class: "bc-share-btn") { v =>
                 v.attr("type", "button")
+                v.aria(.Other("haspopup", "dialog"))
+                v.aria(.Expanded(s.share_open))
                 v.on_click(.ToggleShare)
                 draw_ico("bc-ico bc-ico-upload", mut v)
                 v.span { v => v.text("Share") }
@@ -774,57 +891,61 @@ priv fn draw_header(s: State, mut v: web.View<Msg>) {
 }
 
 priv fn draw_toolbar(s: State, mut v: web.View<Msg>) {
-    v.div(class: "bc-toolbar") { v =>
+    v.div(class: "bc-toolbar", role: "toolbar", label: "Formatting and data toolbar") { v =>
         v.div(class: "bc-tb-group") { v =>
             let undo_cls = if s.can_undo { "bc-tb-btn" } else { "bc-tb-btn is-muted" }
             let redo_cls = if s.can_redo { "bc-tb-btn" } else { "bc-tb-btn is-muted" }
             v.el("button", class: undo_cls, title: "Undo (Ctrl+Z)", label: "Undo") { v =>
                 v.attr("type", "button")
+                if !s.can_undo { v.aria(.Other("disabled", "true")) }
                 v.on_click(.Action("undo"))
                 draw_ico("bc-ico bc-ico-undo", mut v)
             }
             v.el("button", class: redo_cls, title: "Redo (Ctrl+Y)", label: "Redo") { v =>
                 v.attr("type", "button")
+                if !s.can_redo { v.aria(.Other("disabled", "true")) }
                 v.on_click(.Action("redo"))
                 draw_ico("bc-ico bc-ico-redo", mut v)
             }
         }
-        v.leaf("div", class: "bc-tb-sep")
-        v.el("button", class: "bc-tb-btn bc-tb-zoom", title: "Cycle zoom") { v =>
+        v.leaf("div", class: "bc-tb-sep", role: "separator", decorative: true)
+        v.el("button", class: "bc-tb-btn bc-tb-zoom", title: "Cycle zoom", label: "Zoom level") { v =>
             v.attr("type", "button")
             v.on_click(.Action("zoom-cycle"))
             v.span { v => v.text(s.zoom_pct) }
             draw_ico("bc-ico bc-ico-chev", mut v)
         }
-        v.leaf("div", class: "bc-tb-sep")
+        v.leaf("div", class: "bc-tb-sep", role: "separator", decorative: true)
         v.div(class: "bc-tb-group") { v =>
-            v.el("button", class: "bc-tb-btn bc-tb-txt", title: "Format as currency") { v =>
+            v.el("button", class: "bc-tb-btn bc-tb-txt", title: "Format as currency", label: "Format as currency") { v =>
                 v.attr("type", "button")
                 v.on_click(.Action("fmt-currency"))
                 v.text("$")
             }
-            v.el("button", class: "bc-tb-btn bc-tb-txt", title: "Format as percent") { v =>
+            v.el("button", class: "bc-tb-btn bc-tb-txt", title: "Format as percent", label: "Format as percent") { v =>
                 v.attr("type", "button")
                 v.on_click(.Action("fmt-percent"))
                 v.text("%")
             }
-            v.el("button", class: "bc-tb-btn bc-tb-txt is-muted", title: "Toggle decimals") { v =>
+            v.el("button", class: "bc-tb-btn bc-tb-txt is-muted", title: "Toggle decimals", label: "Toggle decimals") { v =>
                 v.attr("type", "button")
                 v.on_click(.Action("fmt-decimals"))
                 v.text(".00")
             }
         }
-        v.leaf("div", class: "bc-tb-sep")
+        v.leaf("div", class: "bc-tb-sep", role: "separator", decorative: true)
         v.div(class: "bc-tb-group") { v =>
             let b_cls = if s.is_bold { "bc-tb-btn bc-tb-b is-active" } else { "bc-tb-btn bc-tb-b" }
             let i_cls = if s.is_italic { "bc-tb-btn bc-tb-i is-active" } else { "bc-tb-btn bc-tb-i is-muted" }
-            v.el("button", class: b_cls, title: "Bold") { v =>
+            v.el("button", class: b_cls, title: "Bold", label: "Bold") { v =>
                 v.attr("type", "button")
+                v.aria(.Pressed(s.is_bold))
                 v.on_click(.Action("bold"))
                 v.text("B")
             }
-            v.el("button", class: i_cls, title: "Italic") { v =>
+            v.el("button", class: i_cls, title: "Italic", label: "Italic") { v =>
                 v.attr("type", "button")
+                v.aria(.Pressed(s.is_italic))
                 v.on_click(.Action("italic"))
                 v.text("I")
             }
@@ -835,21 +956,24 @@ priv fn draw_toolbar(s: State, mut v: web.View<Msg>) {
             let ar = if s.align == "right" { "bc-tb-btn is-active" } else { "bc-tb-btn" }
             v.el("button", class: al, title: "Align left", label: "Align left") { v =>
                 v.attr("type", "button")
+                v.aria(.Pressed(s.align == "left"))
                 v.on_click(.Action("align-left"))
                 draw_ico("bc-ico bc-ico-align-l", mut v)
             }
             v.el("button", class: ac, title: "Align center", label: "Align center") { v =>
                 v.attr("type", "button")
+                v.aria(.Pressed(s.align == "center"))
                 v.on_click(.Action("align-center"))
                 draw_ico("bc-ico bc-ico-align-c", mut v)
             }
             v.el("button", class: ar, title: "Align right", label: "Align right") { v =>
                 v.attr("type", "button")
+                v.aria(.Pressed(s.align == "right"))
                 v.on_click(.Action("align-right"))
                 draw_ico("bc-ico bc-ico-align-r", mut v)
             }
         }
-        v.leaf("div", class: "bc-tb-sep")
+        v.leaf("div", class: "bc-tb-sep", role: "separator", decorative: true)
         v.div(class: "bc-tb-group") { v =>
             v.el("button", class: "bc-tb-btn", title: "Toggle borders", label: "Borders") { v =>
                 v.attr("type", "button")
@@ -867,7 +991,7 @@ priv fn draw_toolbar(s: State, mut v: web.View<Msg>) {
                 draw_ico("bc-ico bc-ico-filter", mut v)
             }
         }
-        v.leaf("div", class: "bc-tb-sep")
+        v.leaf("div", class: "bc-tb-sep", role: "separator", decorative: true)
         v.el("button", class: "bc-tb-action", title: "Import CSV or TSV") { v =>
             v.attr("type", "button")
             v.on_click(.Action("import-csv"))
@@ -886,10 +1010,11 @@ priv fn draw_toolbar(s: State, mut v: web.View<Msg>) {
 
 priv fn draw_formula_bar(s: State, mut v: web.View<Msg>) {
     v.div(class: "bc-formula-bar") { v =>
-        v.div(class: "bc-name-box") { v => v.text(s.active_cell) }
-        v.div(class: "bc-lang-badge") { v => v.text("js") }
+        v.div(class: "bc-name-box", role: "status", label: "Active cell") { v => v.text(s.active_cell) }
+        v.div(class: "bc-lang-badge", decorative: true) { v => v.text("js") }
         v.el("input", key: "formula-input", id: "bc-formula-input", class: "bc-formula-input", label: "JavaScript formula") { v =>
             v.attr("type", "text")
+            v.aria(.Invalid(s.formula_is_error))
             v.attr("spellcheck", "false")
             v.attr("autocomplete", "off")
             v.attr("placeholder", "Value or JS expression, e.g. cell(\"B2\") * cell(\"C2\")")
@@ -941,9 +1066,9 @@ priv fn draw_grid_overlays(g: GridState, mut v: web.View<Msg>) {
         if !g.cycle_key.is_empty() {
             let ctitle = "Circular reference in ${g.cycle_key}"
             let rev_act = "revert-cell:${g.cycle_key}"
-            v.div(key: "bc-pop-cycle", class: "bc-popover is-cycle") { v =>
+            v.div(key: "bc-pop-cycle", class: "bc-popover is-cycle", role: "alertdialog", label: ctitle) { v =>
                 v.attr("style", g.cycle_style)
-                v.leaf("div", class: "bc-pop-bar is-red")
+                v.leaf("div", class: "bc-pop-bar is-red", decorative: true)
                 v.div(class: "bc-pop-body") { v =>
                     v.div(class: "bc-pop-title") { v => v.text(ctitle) }
                     v.div(class: "bc-pop-chain") { v => v.text(g.cycle_chain) }
@@ -962,9 +1087,10 @@ priv fn draw_grid_overlays(g: GridState, mut v: web.View<Msg>) {
 
         if !g.excel_key.is_empty() {
             let rep_act = "replace-js:${g.excel_key}"
-            v.div(key: "bc-pop-excel", class: "bc-popover is-excel") { v =>
+            let xl_lbl = "Unsupported Excel syntax in ${g.excel_key}"
+            v.div(key: "bc-pop-excel", class: "bc-popover is-excel", role: "alertdialog", label: xl_lbl) { v =>
                 v.attr("style", g.excel_style)
-                v.leaf("div", class: "bc-pop-bar is-dark")
+                v.leaf("div", class: "bc-pop-bar is-dark", decorative: true)
                 v.div(class: "bc-pop-body") { v =>
                     v.div(class: "bc-pop-title") { v => v.text("Bloodcells only runs JavaScript") }
                     v.div(class: "bc-pop-hint") { v => v.text("Try: range(\"E2:E11\").reduce((a, b) => a + b, 0)") }
@@ -987,21 +1113,22 @@ priv fn draw_grid(s: State, mut v: web.View<Msg>) {
     // only the visible viewport — zero DOM row nodes. In "dom" mode, blood-web diffs keyed rows.
     let g = s.grid
     let is_dom = s.render_mode == "dom"
-    v.el("main", key: "bc-grid-host", id: "bc-grid-host", class: "bc-grid-host") { v =>
+    let grid_lbl = "Spreadsheet ${s.active_tab}"
+    v.el("main", key: "bc-grid-host", id: "bc-grid-host", class: "bc-grid-host", label: grid_lbl) { v =>
         v.div(key: "bc-scroller", id: "bc-scroller", class: "bc-scroller") { v =>
             v.div(key: "bc-spacer", id: "bc-spacer", class: "bc-spacer") { v =>
                 v.attr("style", g.spacer_style)
                 if is_dom {
-                    v.div(key: "bc-grid-layer", id: "bc-grid-layer", class: "bc-grid-layer") { v =>
+                    v.div(key: "bc-grid-layer", id: "bc-grid-layer", class: "bc-grid-layer", role: "grid", label: grid_lbl) { v =>
                         v.attr("style", g.layer_style)
-                        v.div(key: "bc-col-hdr-row", class: "bc-col-hdr-row") { v =>
+                        v.div(key: "bc-col-hdr-row", class: "bc-col-hdr-row", role: "row") { v =>
                             v.attr("style", g.hdr_style)
-                            v.leaf("div", key: "bc-corner", class: "bc-corner")
+                            v.leaf("div", key: "bc-corner", class: "bc-corner", decorative: true)
                             for ci in 0..g.cols.len() {
                                 let col = g.cols[ci]
                                 let col_key = "col-${ci}"
                                 let col_cls = if col.active { "bc-col-hdr is-active" } else { "bc-col-hdr" }
-                                v.div(key: col_key, class: col_cls) { v =>
+                                v.div(key: col_key, class: col_cls, role: "columnheader") { v =>
                                     v.attr("style", col.style)
                                     v.text(col.letter)
                                 }
@@ -1010,18 +1137,20 @@ priv fn draw_grid(s: State, mut v: web.View<Msg>) {
                         for ri in 0..g.rows.len() {
                             let row = g.rows[ri]
                             let rkey = "r-${row.row_num}"
-                            v.div(key: rkey, class: row.cls) { v =>
+                            v.div(key: rkey, class: row.cls, role: "row") { v =>
                                 v.attr("style", row.style)
-                                v.div(class: row.hdr_cls) { v => v.text(row.row_num) }
+                                v.div(class: row.hdr_cls, role: "rowheader") { v => v.text(row.row_num) }
                                 for ci in 0..row.cells.len() {
                                     let cell = row.cells[ci]
                                     let ckey = "c-${cell.key}"
-                                    v.div(key: ckey, class: cell.cls) { v =>
+                                    let ed_lbl = "Edit cell ${cell.key}"
+                                    v.div(key: ckey, class: cell.cls, role: "gridcell") { v =>
                                         v.attr("style", cell.style)
                                         v.attr("data-cell", cell.key)
+                                        v.aria(.Selected(cell.key == s.active_cell || cell.cls.contains("is-selected")))
                                         if cell.editing {
                                             let edkey = "ed-${cell.key}"
-                                            v.el("input", key: edkey, class: "bc-cell-editor") { v =>
+                                            v.el("input", key: edkey, class: "bc-cell-editor", label: ed_lbl) { v =>
                                                 v.attr("type", "text")
                                                 v.value(cell.text)
                                             }
@@ -1029,7 +1158,7 @@ priv fn draw_grid(s: State, mut v: web.View<Msg>) {
                                             v.span(class: "bc-cell-text") { v => v.text(cell.text) }
                                         }
                                         if cell.has_knob {
-                                            v.leaf("div", class: "bc-fill-knob")
+                                            v.leaf("div", class: "bc-fill-knob", decorative: true)
                                         }
                                     }
                                 }
@@ -1037,9 +1166,19 @@ priv fn draw_grid(s: State, mut v: web.View<Msg>) {
                         }
                     }
                 } else {
-                    v.el("canvas", key: "bc-grid-canvas", id: "bc-grid-canvas", class: "bc-grid-canvas") { v =>
+                    let canvas_lbl = if s.a11y_announce.is_empty() { grid_lbl.clone() } else { s.a11y_announce.clone() }
+                    v.el("canvas", key: "bc-grid-canvas", id: "bc-grid-canvas", class: "bc-grid-canvas", role: "grid", label: canvas_lbl, tab: .Yes) { v =>
                         v.attr("data-renderer", s.render_mode)
                         v.attr("data-active-cell", s.active_cell)
+                        v.aria(.Other("roledescription", "spreadsheet grid"))
+                        v.aria(.Other("activedescendant", "bc-a11y-active-cell"))
+                        // Accessible fallback subtree inside <canvas> for assistive technologies
+                        v.div(key: "bc-a11y-active-row", role: "row") { v =>
+                            v.div(key: "bc-a11y-active-cell", id: "bc-a11y-active-cell", role: "gridcell") { v =>
+                                v.aria(.Selected(true))
+                                v.text(canvas_lbl)
+                            }
+                        }
                     }
                 }
                 draw_grid_overlays(g, mut v)
@@ -1050,7 +1189,7 @@ priv fn draw_grid(s: State, mut v: web.View<Msg>) {
 
 priv fn draw_tabs(s: State, mut v: web.View<Msg>) {
     v.footer(class: "bc-tabbar") { v =>
-        v.div(class: "bc-tabs") { v =>
+        v.div(class: "bc-tabs", role: "tablist", label: "Sheets") { v =>
             v.el("button", class: "bc-tab-add", title: "Add sheet", label: "Add sheet") { v =>
                 v.attr("type", "button")
                 v.on_click(.AddTab)
@@ -1062,39 +1201,143 @@ priv fn draw_tabs(s: State, mut v: web.View<Msg>) {
                 let cls = if is_active { "bc-tab is-active" } else { "bc-tab" }
                 let tname = tab.name.clone()
                 let tkey = "tab-${tab.id}"
-                v.el("button", key: tkey, class: cls) { v =>
+                v.el("button", key: tkey, class: cls, role: "tab") { v =>
                     v.attr("type", "button")
+                    v.aria(.Selected(is_active))
                     v.on_click(.SelectTab(tname.clone()))
                     v.text(tab.name)
+                    if !s.peer_tabs.is_empty() {
+                        let titems = s.peer_tabs.split("\x1e")
+                        for ti in 0..titems.len() {
+                            let tf = titems[ti].split("\x1c")
+                            if tf.len() >= 2u64 && tf[0] == tab.name {
+                                let dot_st = "background:${tf[1]}"
+                                v.span(class: "bc-tab-peer-dot", decorative: true) { v =>
+                                    v.attr("style", dot_st)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         let st_cls = if s.status_is_error { "bc-status is-error" } else { "bc-status" }
-        v.div(class: st_cls) { v => v.text(s.status_text) }
+        v.div(class: st_cls, role: "status") { v => v.text(s.status_text) }
     }
 }
 
 priv fn draw_share_modal(s: State, mut v: web.View<Msg>) {
     if !s.share_open { return }
+    let in_room = !s.room_id.is_empty()
+    let modal_title = "Share ${s.doc_name}"
     v.div(class: "bc-modal-backdrop") { v =>
         v.on_click(.CloseShare)
-        v.div(class: "bc-modal") { v =>
+        v.div(class: "bc-modal", role: "dialog", label: modal_title) { v =>
+            v.aria(.Other("modal", "true"))
             v.on(web.CLICK, stop: true) { _ev => .None }
-            v.div(class: "bc-modal__title") { v => v.text("Share ${s.doc_name}") }
+            v.div(class: "bc-modal__head") { v =>
+                v.div(class: "bc-modal__title") { v => v.text(modal_title) }
+                let badge_txt = if s.room_status == "connected" {
+                    "E2EE · ${s.peer_count} live"
+                } else if s.room_status == "connecting" {
+                    "Joining…"
+                } else if s.room_status == "reconnecting" {
+                    "Reconnecting…"
+                } else {
+                    "Local"
+                }
+                let badge_cls = "bc-modal__status is-${s.room_status}"
+                v.span(class: badge_cls, role: "status") { v => v.text(badge_txt) }
+            }
             v.p(class: "bc-modal__desc") { v =>
-                v.text("Bloodcells runs locally in Blood WebAssembly (blood-web v4 + native calc/CSV/sort engine). Export a CSV or copy your workbook link.")
+                v.text("Live rooms are end-to-end encrypted with AES-256-GCM. The key stays in the URL hash and never leaves your browser.")
+            }
+            v.div(class: "bc-share-field") { v =>
+                v.el("label", class: "bc-share-label") { v =>
+                    v.attr("for", "bc-share-name-input")
+                    v.text("Display name")
+                }
+                v.el("input", key: "bc-share-name-input", id: "bc-share-name-input", class: "bc-share-input") { v =>
+                    v.attr("type", "text")
+                    v.attr("maxlength", "28")
+                    v.attr("placeholder", "Your name")
+                    v.attr("autocomplete", "off")
+                    v.value(s.display_name)
+                    v.on(web.INPUT) { ev =>
+                        if ev.composing { .None } else { .Some(.DisplayNameInput(ev.value.clone())) }
+                    }
+                    v.on(web.FOCUS_IN) { _ev => .Some(.DisplayNameFocus) }
+                    v.on(web.FOCUS_OUT) { _ev => .Some(.DisplayNameBlur) }
+                }
+            }
+            if in_room && !s.share_link.is_empty() {
+                v.div(class: "bc-share-field") { v =>
+                    v.el("label", class: "bc-share-label") { v =>
+                        v.attr("for", "bc-share-url-input")
+                        v.text("Live room link")
+                    }
+                    v.el("input", key: "bc-share-url-input", id: "bc-share-url-input", class: "bc-share-input is-mono") { v =>
+                        v.attr("type", "text")
+                        v.attr("readonly", "readonly")
+                        v.value(s.share_link)
+                    }
+                }
+            }
+            if in_room && !s.peer_list.is_empty() {
+                v.div(class: "bc-share-peers") { v =>
+                    v.div(class: "bc-share-label") { v => v.text("Connected") }
+                    let rows = s.peer_list.split("\x1e")
+                    for ri in 0..rows.len() {
+                        let rf = rows[ri].split("\x1c")
+                        if rf.len() >= 4u64 {
+                            let rkey = "sp-${rf[0]}"
+                            let rdot = "background:${rf[1]}"
+                            let rname = rf[2].clone()
+                            let rcell = rf[3].clone()
+                            v.div(key: rkey, class: "bc-share-peer-row") { v =>
+                                v.span(class: "bc-share-peer-swatch", decorative: true) { v =>
+                                    v.attr("style", rdot)
+                                }
+                                v.span(class: "bc-share-peer-name") { v => v.text(rname) }
+                                v.span(class: "bc-share-peer-cell") { v => v.text(rcell) }
+                            }
+                        }
+                    }
+                }
             }
             v.div(class: "bc-modal__actions") { v =>
-                let copy_label = if s.share_copied { "Link copied" } else { "Copy link" }
-                v.el("button", class: "bc-btn-primary") { v =>
-                    v.attr("type", "button")
-                    v.on_click(.CopyShare)
-                    v.text(copy_label)
+                if in_room {
+                    let copy_label = if s.share_copied { "Room link copied" } else { "Copy room link" }
+                    v.el("button", key: "bc-copy-room-btn", class: "bc-btn-primary", autofocus: true) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.CopyShare)
+                        v.text(copy_label)
+                    }
+                } else {
+                    v.el("button", key: "bc-start-room-btn", class: "bc-btn-primary", autofocus: true) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.StartRoom)
+                        v.text("Start live room")
+                    }
                 }
-                v.el("button", class: "bc-btn-ghost") { v =>
+                let snap_label = if s.snapshot_copied { "Snapshot copied" } else { "Copy snapshot" }
+                v.el("button", key: "bc-copy-snap-btn", class: "bc-btn-ghost") { v =>
                     v.attr("type", "button")
-                    v.on_click(.Action("export-csv"))
-                    v.text("Download CSV")
+                    v.on_click(.CopySnapshot)
+                    v.text(snap_label)
+                }
+                if in_room {
+                    v.el("button", key: "bc-leave-room-btn", class: "bc-btn-ghost is-danger") { v =>
+                        v.attr("type", "button")
+                        v.on_click(.LeaveRoom)
+                        v.text("Leave")
+                    }
+                } else {
+                    v.el("button", class: "bc-btn-ghost") { v =>
+                        v.attr("type", "button")
+                        v.on_click(.Action("export-csv"))
+                        v.text("CSV")
+                    }
                 }
                 v.el("button", class: "bc-btn-ghost") { v =>
                     v.attr("type", "button")
@@ -1108,6 +1351,17 @@ priv fn draw_share_modal(s: State, mut v: web.View<Msg>) {
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
     v.div(class: "bc-app") { v =>
+        // Screen-reader live regions live outside .bc-workspace so modal `inert` never silences them.
+        v.div(key: "bc-a11y-polite", id: "bc-a11y-polite", class: "bc-sr-only", role: "status") { v =>
+            v.aria(.Live(.Polite))
+            v.aria(.Other("atomic", "true"))
+            v.text(s.a11y_announce)
+        }
+        v.div(key: "bc-a11y-assertive", id: "bc-a11y-assertive", class: "bc-sr-only", role: "alert") { v =>
+            v.aria(.Live(.Assertive))
+            v.aria(.Other("atomic", "true"))
+            v.text(s.a11y_alert)
+        }
         // Hidden sync input for chrome/toolbar/status metadata from the thin browser adapter.
         v.el("input", key: "bc-sync-input", id: "bc-sync-input", class: "bc-sr-only", label: "Engine sync") { v =>
             v.attr("type", "text")
@@ -1128,20 +1382,23 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                 if ev.composing { .None } else { .Some(.SyncGrid(ev.value.clone())) }
             }
         }
-        draw_header(s, mut v)
-        draw_toolbar(s, mut v)
-        draw_formula_bar(s, mut v)
-        draw_grid(s, mut v)
-        draw_tabs(s, mut v)
+        v.div(key: "bc-workspace", class: "bc-workspace", inert: s.share_open) { v =>
+            draw_header(s, mut v)
+            draw_toolbar(s, mut v)
+            draw_formula_bar(s, mut v)
+            draw_grid(s, mut v)
+            draw_tabs(s, mut v)
+        }
         v.div(key: "bc-overlays", class: "bc-overlays") { v =>
             if !s.menu_open.is_empty() {
-                v.div(key: "bc-menu-dismiss", class: "bc-menu-dismiss") { v =>
+                v.div(key: "bc-menu-dismiss", class: "bc-menu-dismiss", decorative: true) { v =>
                     v.on_click(.CloseMenu)
                 }
             }
             draw_share_modal(s, mut v)
             if !s.toast.is_empty() {
-                v.div(key: "bc-toast", class: "bc-toast") { v =>
+                v.div(key: "bc-toast", class: "bc-toast", role: "status") { v =>
+                    v.aria(.Live(.Polite))
                     v.on_click(.DismissToast)
                     v.text(s.toast)
                 }
@@ -1150,15 +1407,21 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     }
 }
 
-pub fn part() -> web.Part<State, Msg, web.Empty> {
-    web.Part.from("bloodcells", init, draw, on).on_mount(on_mount)
+pub fn listen(s: State, mut subs: web.Subs<Msg>) {
+    if s.share_open {
+        subs.shortcut("Escape", .CloseShare, web.ShortcutOptions { ignore_inputs: false })
+    } else if !s.menu_open.is_empty() {
+        subs.shortcut("Escape", .CloseMenu, web.ShortcutOptions { ignore_inputs: false })
+    }
 }
 
-pub fn islands(mut b: web.Bundle) {
-    b.add(part())
+pub fn app() -> web.App<State, Msg> {
+    web.App.from("bloodcells", init, draw, on)
+        .listen(listen)
+        .on_mount(on_mount)
 }
 
 @export("bw_call")
 pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
-    web.abi.serve(islands, op, h, arg, input, mut out)
+    web.host.dispatch_prod(app(), op, h, arg, input, mut out)
 }

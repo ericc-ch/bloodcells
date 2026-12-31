@@ -1,7 +1,6 @@
-/// Compact open-addressing `u64 -> u64` hash map (splitmix64 + linear probing
-/// with backward-shift deletion). Avoids pulling `std.Map` and BLAKE3 into
-/// freestanding WASM islands while remaining `std.Storable` and `O(1)`.
-namespace web
+/// Compact open-addressing `u64 -> u64` hash map and output-buffer copy helper
+/// local to `bloodcells` so `calc.blood` and `sync.blood` never depend on `web.internal`.
+namespace bloodcells
 
 pub struct U64Map {
     priv keys: Vec<u64>
@@ -103,7 +102,6 @@ pub fn U64Map.remove(mut m: U64Map, k: u64) -> Option<u64> {
         if m.keys[i] == k {
             let prev = m.vals[i]
             m.count -= 1u64
-            // Backward-shift deletion keeps probe chains dense without tombstones.
             let j = i
             while true {
                 j = (j + 1u64) & mask
@@ -123,4 +121,12 @@ pub fn U64Map.remove(mut m: U64Map, k: u64) -> Option<u64> {
         i = (i + 1u64) & mask
     }
     .None
+}
+
+pub fn bc_copy_out(data: [u8], mut out: [u8]) -> u64 {
+    let n = data.len()
+    if n <= out.len() && n > 0u64 {
+        let _ = std.slice.copy_bytes(mut out[0u64..n], data)
+    }
+    n
 }

@@ -2,7 +2,7 @@
 namespace web
 
 /// Renders a flat-arena `Tree` to clean SSR HTML (used as the parity oracle for `SsrSink`).
-pub fn render_tree_html(tree: Tree, mut out: std.bytes.Bytes) {
+priv fn render_tree_html(tree: Tree, mut out: std.bytes.Bytes) {
     let none_sel: Option<str> = .None
     let ch = tree.first_root
     while ch != NO_NODE {
@@ -12,7 +12,7 @@ pub fn render_tree_html(tree: Tree, mut out: std.bytes.Bytes) {
     }
 }
 
-pub fn is_bool_attr(name: str) -> bool {
+priv fn is_bool_attr(name: str) -> bool {
     match name {
         "hidden" | "disabled" | "required" | "readonly" | "autofocus" | "inert"
         | "checked" | "selected" | "multiple" | "open" | "novalidate" => true,
@@ -24,15 +24,15 @@ priv fn node_value_of(tree: Tree, n: Node) -> Option<str> {
     if n.extra_idx != NO_NODE {
         let ex = tree.extras[n.extra_idx.to_u64()]
         for i in 0..ex.str_props.len() {
-            if tree.span_eq_str(ex.str_props[i].name, "value") {
-                return .Some(tree.span_str(ex.str_props[i].val))
+            if Tree.span_eq_str(tree, ex.str_props[i].name, "value") {
+                return .Some(Tree.span_str(tree, ex.str_props[i].val))
             }
         }
     }
     let ao = n.attr_off.to_u64()
     for i in 0..n.attr_len.to_u64() {
         let a = tree.attrs[ao + i]
-        if tree.span_eq_str(a.name, "value") { return .Some(tree.span_str(a.val)) }
+        if Tree.span_eq_str(tree, a.name, "value") { return .Some(Tree.span_str(tree, a.val)) }
     }
     .None
 }
@@ -55,14 +55,14 @@ priv fn option_effective_value(tree: Tree, n: Node) -> str {
 priv fn render_node_html(tree: Tree, idx: u64, selected_val: Option<str>, mut out: std.bytes.Bytes) {
     let n = tree.nodes[idx]
     match n.kind {
-        .Text => push_escaped(mut out, tree.span_str(n.text)),
+        .Text => push_escaped(mut out, Tree.span_str(tree, n.text)),
         .RawHtml => {
             let lo = n.text.off.to_u64()
             out.push_bytes(tree.strs.view_of()[lo..(lo + n.text.len.to_u64())])
         },
         .Memo => (),
         .Elem => {
-            let tag = tree.span_str(n.text)
+            let tag = Tree.span_str(tree, n.text)
             let is_textarea = tag == "textarea"
             let is_select = tag == "select"
             let is_option = tag == "option"
@@ -72,10 +72,10 @@ priv fn render_node_html(tree: Tree, idx: u64, selected_val: Option<str>, mut ou
             let ao = n.attr_off.to_u64()
             for i in 0..n.attr_len.to_u64() {
                 let a = tree.attrs[ao + i]
-                let aname = tree.span_str(a.name)
+                let aname = Tree.span_str(tree, a.name)
                 if aname == "value" && (is_textarea || is_select) { continue }
                 if aname == "selected" { has_selected = true }
-                let aval = tree.span_str(a.val)
+                let aval = Tree.span_str(tree, a.val)
                 out.push_byte(' ')
                 out.push_str(aname)
                 if !aval.is_empty() || !is_bool_attr(aname) {
@@ -88,18 +88,18 @@ priv fn render_node_html(tree: Tree, idx: u64, selected_val: Option<str>, mut ou
                 let ex = tree.extras[n.extra_idx.to_u64()]
                 for i in 0..ex.str_props.len() {
                     let p = ex.str_props[i]
-                    if tree.span_eq_str(p.name, "value") && !is_textarea && !is_select {
+                    if Tree.span_eq_str(tree, p.name, "value") && !is_textarea && !is_select {
                         out.push_str(" value=\"")
-                        push_escaped(mut out, tree.span_str(p.val))
+                        push_escaped(mut out, Tree.span_str(tree, p.val))
                         out.push_byte('"')
                     }
                 }
                 for i in 0..ex.bool_props.len() {
                     let p = ex.bool_props[i]
                     if !p.val { continue }
-                    if tree.span_eq_str(p.name, "checked") { out.push_str(" checked") }
-                    else if tree.span_eq_str(p.name, "disabled") { out.push_str(" disabled") }
-                    else if tree.span_eq_str(p.name, "selected") && !has_selected {
+                    if Tree.span_eq_str(tree, p.name, "checked") { out.push_str(" checked") }
+                    else if Tree.span_eq_str(tree, p.name, "disabled") { out.push_str(" disabled") }
+                    else if Tree.span_eq_str(tree, p.name, "selected") && !has_selected {
                         out.push_str(" selected")
                         has_selected = true
                     }
@@ -147,14 +147,13 @@ priv fn render_node_html(tree: Tree, idx: u64, selected_val: Option<str>, mut ou
     }
 }
 
-/// Formats a `f32` to at most 2 decimal places for CSS style writes.
-pub fn fmt_f32_2(x: f32) -> str {
+/// Appends `x` formatted to at most 2 decimal places (pure ASCII) directly into `out`.
+priv fn push_f32_2(mut out: std.bytes.Bytes, x: f32) {
     let neg = x < 0.0
     let ax = if neg { 0.0 - x } else { x }
     let scaled: u64 = (ax * 100.0 + 0.5).to_u64()
     let whole = scaled / 100u64
     let frac = scaled % 100u64
-    let out = std.bytes.Bytes.new()
     if neg && scaled > 0u64 { out.push_byte('-') }
     out.push_u64(whole)
     if frac > 0u64 {
@@ -168,17 +167,15 @@ pub fn fmt_f32_2(x: f32) -> str {
             out.push_u64(frac)
         }
     }
-    std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Formats a `f32` to at most 3 decimal places (for smooth scale/opacity).
-pub fn fmt_f32_3(x: f32) -> str {
+/// Appends `x` formatted to 3 decimal places when fractional (pure ASCII) directly into `out`.
+priv fn push_f32_3(mut out: std.bytes.Bytes, x: f32) {
     let neg = x < 0.0
     let ax = if neg { 0.0 - x } else { x }
     let scaled: u64 = (ax * 1000.0 + 0.5).to_u64()
     let whole = scaled / 1000u64
     let frac = scaled % 1000u64
-    let out = std.bytes.Bytes.new()
     if neg && scaled > 0u64 { out.push_byte('-') }
     out.push_u64(whole)
     if frac > 0u64 {
@@ -187,26 +184,21 @@ pub fn fmt_f32_3(x: f32) -> str {
         else if frac < 100u64 { out.push_byte('0'); out.push_u64(frac) }
         else { out.push_u64(frac) }
     }
-    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Serializes `Store` (locals, loads, springs) into a snapshot stream.
 @inline(never)
-pub fn write_store_snap(s: Store, mut out: WireOut) {
+priv fn write_store_snap(s: Store, mut out: WireOut) {
     out.u32(s.locals.len().to_u32())
     for i in 0..s.locals.len() {
         out.u64(s.locals[i].id)
         out.u64(s.locals[i].schema)
         out.bytes(s.locals[i].bytes)
     }
-    out.u32(s.loads.len().to_u32())
-    for i in 0..s.loads.len() {
-        out.str(s.loads[i].key)
-        out.str(s.loads[i].url)
-        out.u64(s.loads[i].schema)
-        out.bool(s.loads[i].has_value)
-        out.str(s.loads[i].json)
-        out.bool(s.loads[i].seeded)
+    out.u64(s.next_req)
+    out.u32(s.in_flight.len().to_u32())
+    for i in 0..s.in_flight.len() {
+        out.u64(s.in_flight[i])
     }
     out.u32(s.springs.len().to_u32())
     for i in 0..s.springs.len() {
@@ -234,7 +226,7 @@ pub fn write_store_snap(s: Store, mut out: WireOut) {
 }
 
 @inline(never)
-pub fn read_store_snap(mut src: WireIn) -> Store fails { WireError } {
+priv fn read_store_snap(mut src: WireIn) -> Store fails { WireError } {
     let s = Store.new()
     let nl = src.u32()?.to_u64()
     for _i in 0..nl {
@@ -243,20 +235,11 @@ pub fn read_store_snap(mut src: WireIn) -> Store fails { WireError } {
         let bytes = src.bytes()?
         s.locals.push(LocalSlot { id, schema, bytes, seen: true })
     }
-    let nd = src.u32()?.to_u64()
-    for _i in 0..nd {
-        let key = src.str()?
-        let url = src.str()?
-        let schema = src.u64()?
-        let has_value = src.bool()?
-        let json = src.str()?
-        let seeded = src.bool()?
-        let req_url = if has_value || seeded { url.clone() } else { "" }
-        s.loads.push(LoadSlot {
-            key, url, schema, has_value, json, error: .None,
-            loading: false, seeded, fresh: false, requested_url: req_url,
-            force_refresh: false, seen: true,
-        })
+    let nr = src.u64()?
+    s.next_req = if nr == 0u64 { 1u64 } else { nr }
+    let nf = src.u32()?.to_u64()
+    for _i in 0..nf {
+        s.in_flight.push(src.u64()?)
     }
     let ns = src.u32()?.to_u64()
     for _i in 0..ns {
@@ -274,12 +257,13 @@ pub fn read_store_snap(mut src: WireIn) -> Store fails { WireError } {
             lane: .Geometry,
             delay_s: 0.0,
             is_presence,
+            moving_neg: to < x,
             initialized,
             dirty: initialized,
             seen: true,
         })
     }
-    s.rebuild_spring_idx()
+    Store.rebuild_spring_idx(mut s)
     s.hydrated = src.bool()?
     let np = src.u32()?.to_u64()
     for _i in 0..np {
@@ -304,7 +288,7 @@ pub fn read_store_snap(mut src: WireIn) -> Store fails { WireError } {
 /// Trees containing `View.memo` nodes write version 0 so `RESTORE` cleanly remounts DOM
 /// while still preserving `State` and `Store`.
 @inline(never)
-pub fn write_tree_snap(t: Tree, next_dom_id: u32, mut out: WireOut) {
+priv fn write_tree_snap(t: Tree, next_dom_id: u32, mut out: WireOut) {
     if t.has_memo {
         out.u32(0u32)
         return
@@ -356,7 +340,7 @@ pub fn write_tree_snap(t: Tree, next_dom_id: u32, mut out: WireOut) {
 }
 
 @inline(never)
-pub fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
+priv fn read_tree_snap(mut src: WireIn) -> Option<(Tree, u32)> {
     let r: Result<(Tree, u32), WireError> = try {
         let ver = src.u32()?
         if ver != TREE_WIRE_VERSION { fail WireError.BadData }

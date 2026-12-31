@@ -77,6 +77,7 @@ pub fn WireOut.str(mut out: WireOut, s: str) {
 pub struct WireIn {
     priv data: Vec<u8>
     priv pos: u64
+    priv zero_items: u64
 }
 
 pub fn WireIn.new(src: [u8]) -> WireIn {
@@ -84,11 +85,11 @@ pub fn WireIn.new(src: [u8]) -> WireIn {
     for i in 0..src.len() {
         data.push(src[i])
     }
-    WireIn { data, pos: 0u64 }
+    WireIn { data, pos: 0u64, zero_items: 0u64 }
 }
 
 pub fn WireIn.from_vec(move data: Vec<u8>) -> WireIn {
-    WireIn { data, pos: 0u64 }
+    WireIn { data, pos: 0u64, zero_items: 0u64 }
 }
 
 pub fn WireIn.remaining(src: WireIn) -> u64 {
@@ -285,6 +286,19 @@ impl Wire for str {
     fn take(mut src: WireIn) -> Self fails { WireError } { src.str()? }
 }
 
+/// Maximum total zero-byte elements accepted across a single `WireIn` decode
+/// (`Vec<T>` and `std.OrderedMap<K, V>`), preventing amplification on nested payloads.
+priv const MAX_ZERO_BYTE_ITEMS: u64 = 4096u64
+
+priv fn note_zero_item(mut src: WireIn, before: u64) fails { WireError } {
+    if src.pos == before {
+        src.zero_items += 1u64
+        if src.zero_items > MAX_ZERO_BYTE_ITEMS {
+            fail .BadData
+        }
+    }
+}
+
 impl<T: Wire> Wire for Vec<T> {
     fn schema() -> u64 { wire_mix(wire_hash(FNV_OFFSET, "Vec"), T.schema()) }
     fn put(x: Self, mut out: WireOut) {
@@ -295,9 +309,14 @@ impl<T: Wire> Wire for Vec<T> {
     }
     fn take(mut src: WireIn) -> Self fails { WireError } {
         let n = src.u32()?.to_u64()
-        let out = Vec.with_capacity<T>(if n > 4096u64 { 4096u64 } else { n })
+        let rem = src.remaining()
+        let cap = if n < rem { n } else { rem }
+        let out = Vec.with_capacity<T>(if cap > MAX_ZERO_BYTE_ITEMS { MAX_ZERO_BYTE_ITEMS } else { cap })
         for _i in 0..n {
-            out.push(T.take(mut src)?)
+            let before = src.pos
+            let item = T.take(mut src)?
+            note_zero_item(mut src, before)?
+            out.push(move item)
         }
         out
     }
@@ -318,6 +337,70 @@ impl<T: Wire> Wire for Option<T> {
         let tag = src.u8()?
         if tag == 0u8 { .None }
         else if tag == 1u8 { .Some(T.take(mut src)?) }
+        else { fail .BadTag }
+    }
+}
+
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    fn schema() -> u64 { wire_mix(wire_mix(wire_hash(FNV_OFFSET, "Tuple2"), A.schema()), B.schema()) }
+    fn put(x: Self, mut out: WireOut) {
+        A.put(x.0, mut out)
+        B.put(x.1, mut out)
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let a = A.take(mut src)?
+        let b = B.take(mut src)?
+        (move a, move b)
+    }
+}
+
+/// Binary codec for `std.OrderedMap<K, V>` preserving insertion order.
+/// Note: `std.OrderedMap` uses a deterministic unseeded hash; do not feed untrusted
+/// internet keys into it (use `std.SecureMap` instead).
+impl<K: Wire + Eq + Hash, V: Wire> Wire for std.OrderedMap<K, V> {
+    fn schema() -> u64 {
+        wire_mix(wire_mix(wire_hash(FNV_OFFSET, "OrderedMap"), Wire.schema<K>()), Wire.schema<V>())
+    }
+    fn put(x: Self, mut out: WireOut) {
+        out.u32(x.len().to_u32())
+        x.for_each { k, v =>
+            Wire.put<K>(k, mut out)
+            Wire.put<V>(v, mut out)
+        }
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let n = src.u32()?.to_u64()
+        let rem = src.remaining()
+        let cap = if n < rem { n } else { rem }
+        let out = std.OrderedMap.with_capacity<K, V>(if cap > MAX_ZERO_BYTE_ITEMS { MAX_ZERO_BYTE_ITEMS } else { cap })
+        for _i in 0..n {
+            let before = src.pos
+            let k = Wire.take<K>(mut src)?
+            let v = Wire.take<V>(mut src)?
+            note_zero_item(mut src, before)?
+            out.insert(move k, move v)
+        }
+        out
+    }
+}
+
+impl<T: Wire> Wire for std.FieldPatch<T> {
+    fn schema() -> u64 { wire_mix(wire_hash(FNV_OFFSET, "FieldPatch"), T.schema()) }
+    fn put(x: Self, mut out: WireOut) {
+        match x {
+            .Unchanged => out.u8(0u8),
+            .Clear => out.u8(1u8),
+            .Set { value } => {
+                out.u8(2u8)
+                T.put(value, mut out)
+            },
+        }
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let tag = src.u8()?
+        if tag == 0u8 { .Unchanged }
+        else if tag == 1u8 { .Clear }
+        else if tag == 2u8 { .Set { value: T.take(mut src)? } }
         else { fail .BadTag }
     }
 }

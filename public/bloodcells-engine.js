@@ -4,6 +4,7 @@
 // Supports 3 renderers: "canvas" (default DPR-scaled Canvas2D), "blood-bwc2" (Blood web.Canvas2d BWC2 v1), "dom" (keyed DOM).
 // All workbook mutations route through commitOp() -> sync-log.js for drop-in future blood-web pkg/sync integration.
 import { createSyncLog, OP_TYPES } from "./sync-log.js";
+import { BloodcellsCollab, parseRoomHash, parseSnapshotHash } from "./bc-collab.js";
 
 const COLS = 12; // A..L
 const COL_LETTERS = Array.from({ length: COLS }, (_, i) => String.fromCharCode(65 + i));
@@ -709,6 +710,7 @@ class BloodcellsEngine {
     this.syncSeq = 0;
     this.syncLog = createSyncLog();
     this._applyingRemote = false;
+    this.collab = new BloodcellsCollab(this);
     this.worker = null;
     this.sandboxFrame = null;
     this.sandboxGen = 0;
@@ -724,6 +726,8 @@ class BloodcellsEngine {
       .then((bridge) => {
         this.calcBridge = bridge;
         this.calcWasmReady = true;
+        this.collab.attachWasmExports(bridge.ex);
+        this.bootFromLocationHash();
         return bridge;
       })
       .catch((err) => {
@@ -733,8 +737,29 @@ class BloodcellsEngine {
     this._onSandboxMessage = (ev) => this.handleSandboxMessage(ev);
     this._pendingListeners = new Map();
     window.addEventListener("message", this._onSandboxMessage);
+    window.addEventListener("hashchange", () => this.bootFromLocationHash());
     this.initWorker();
     this.initHiddenFileInput();
+  }
+
+  bootFromLocationHash() {
+    if (this._bootingHash) return;
+    const h = window.location.hash || "";
+    if (parseRoomHash(h)) {
+      if (this.collab.roomId) {
+        const cur = parseRoomHash(h);
+        if (cur && cur.roomId === this.collab.roomId) return;
+      }
+      this._bootingHash = true;
+      this.collab.joinFromHash(h).catch((err) => console.warn("Failed to join room:", err)).finally(() => {
+        this._bootingHash = false;
+      });
+    } else if (parseSnapshotHash(h)) {
+      this._bootingHash = true;
+      this.collab.loadSnapshotFromHash(h).catch((err) => console.warn("Failed to load snapshot:", err)).finally(() => {
+        this._bootingHash = false;
+      });
+    }
   }
 
   getWorkerCode() {
@@ -922,11 +947,13 @@ class BloodcellsEngine {
       const knob = document.createElement("div");
       knob.id = "bc-canvas-knob";
       knob.className = "bc-canvas-knob bc-fill-knob";
+      knob.setAttribute("aria-hidden", "true");
       knob.style.display = "none";
       const ed = document.createElement("input");
       ed.id = "bc-canvas-editor";
       ed.type = "text";
       ed.className = "bc-canvas-editor bc-cell-editor";
+      ed.setAttribute("aria-label", "Edit cell");
       ed.spellcheck = false;
       ed.autocomplete = "off";
       ed.style.display = "none";
@@ -1017,6 +1044,7 @@ class BloodcellsEngine {
     if (this.editingCell) {
       const er = this.getCellRect(this.editingCell);
       if (er) {
+        this.canvasEditorEl.setAttribute("aria-label", `Edit cell ${this.editingCell}`);
         this.canvasEditorEl.style.display = "block";
         this.canvasEditorEl.style.left = `${Math.round(er.localX)}px`;
         this.canvasEditorEl.style.top = `${Math.round(er.localY)}px`;
@@ -1293,6 +1321,62 @@ class BloodcellsEngine {
       ctx.lineWidth = b.lw;
       const half = b.lw * 0.5;
       ctx.strokeRect(b.x + half, b.y + half, b.w - b.lw, b.h - b.lw);
+    }
+
+    // Remote collaborator presence: selection range fill, cell outline, editing ring, and name tag.
+    const remotePeers = this.collab ? this.collab.getActiveSheetPeers(sh) : [];
+    for (let pi = 0; pi < remotePeers.length; pi++) {
+      const rp = remotePeers[pi];
+      if (!rp.activeCell) continue;
+      const pColor = rp.color || "#2f6fd6";
+      if (Array.isArray(rp.sel) && rp.sel.length === 4) {
+        const [c0, r0, c1, r1] = rp.sel;
+        if (c0 >= 0 && c1 < widths.length) {
+          const rx = colX[c0];
+          let rw = 0;
+          for (let cc = c0; cc <= c1; cc++) rw += widths[cc];
+          const ry = COL_HDR_H + (r0 - 1) * ROW_H - logST;
+          const rh = (r1 - r0 + 1) * ROW_H;
+          if (rx + rw >= ROW_HDR_W && rx <= logW && ry + rh >= COL_HDR_H && ry <= logH) {
+            ctx.save();
+            ctx.fillStyle = pColor;
+            ctx.globalAlpha = 0.09;
+            ctx.fillRect(rx, ry, rw, rh);
+            ctx.globalAlpha = 0.55;
+            ctx.strokeStyle = pColor;
+            ctx.lineWidth = 1.25;
+            ctx.strokeRect(rx + 0.6, ry + 0.6, rw - 1.2, rh - 1.2);
+            ctx.restore();
+          }
+        }
+      }
+      const rpos = parseKey(rp.activeCell);
+      if (!rpos || rpos.col < 0 || rpos.col >= widths.length) continue;
+      const px = colX[rpos.col];
+      const pw = widths[rpos.col];
+      const py = COL_HDR_H + (rpos.row - 1) * ROW_H - logST;
+      if (px + pw < ROW_HDR_W || px > logW || py + ROW_H < COL_HDR_H || py > logH) continue;
+
+      ctx.save();
+      ctx.strokeStyle = pColor;
+      ctx.lineWidth = rp.editing ? 2.5 : 2;
+      if (rp.editing) ctx.setLineDash([4, 2]);
+      ctx.strokeRect(px + 1, py + 1, pw - 2, ROW_H - 2);
+      ctx.setLineDash([]);
+
+      // Peer name flag (tucked just above cell, or inside top if on row 1)
+      const tagTxt = rp.editing ? `${rp.name} (editing)` : rp.name;
+      setFont(`600 10px ${fontUi}`);
+      const tw = Math.min(180, ctx.measureText(tagTxt).width + 10);
+      const th = 16;
+      const ty = py - th >= COL_HDR_H ? py - th + 1 : py + 1;
+      const tx = Math.max(ROW_HDR_W + 1, Math.min(logW - tw - 2, px));
+      ctx.fillStyle = pColor;
+      ctx.fillRect(tx, ty, tw, th);
+      ctx.fillStyle = "#FFFFFF";
+      ctx.textAlign = "left";
+      ctx.fillText(tagTxt, tx + 5, ty + th * 0.5 + 0.5, tw - 10);
+      ctx.restore();
     }
 
     // Sticky column header row
@@ -1607,11 +1691,43 @@ class BloodcellsEngine {
     return a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable) && a.id !== "bc-sync-input" && a.id !== "bc-grid-sync-input";
   }
 
+  isInteractiveChromeFocused() {
+    const a = document.activeElement;
+    if (!a || a === document.body || a === this.canvasEl || a === this.scrollEl || a === this.host) return false;
+    if (a.classList?.contains("bc-cell")) return false;
+    if (a.tagName === "BUTTON" || a.tagName === "A" || a.tagName === "SELECT") return true;
+    return !!a.closest?.(".bc-modal, .bc-menu-drop, .bc-ctx-menu, .bc-header, .bc-toolbar, .bc-tabbar, .bc-popover, .bc-import-card");
+  }
+
   bindGlobalKeys() {
     window.addEventListener("keydown", (e) => {
       if (this.isTextInputFocused()) return;
       const mod = e.metaKey || e.ctrlKey;
       const sh = this.sheet;
+
+      if (this.ctxMenuEl) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          this.closeContextMenu(true);
+          return;
+        }
+        if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
+          const items = Array.from(this.ctxMenuEl.querySelectorAll('.bc-ctx-item:not([disabled])'));
+          if (items.length) {
+            e.preventDefault();
+            const cur = items.indexOf(document.activeElement);
+            let next = 0;
+            if (e.key === "ArrowDown") next = cur < 0 ? 0 : (cur + 1) % items.length;
+            else if (e.key === "ArrowUp") next = cur <= 0 ? items.length - 1 : cur - 1;
+            else if (e.key === "End") next = items.length - 1;
+            items[next].focus();
+          }
+          return;
+        }
+        return;
+      }
+
+      if (document.querySelector(".bc-modal")) return;
 
       if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
         e.preventDefault();
@@ -1624,10 +1740,6 @@ class BloodcellsEngine {
         return;
       }
       if (e.key === "Escape") {
-        if (this.ctxMenuEl) {
-          this.closeContextMenu();
-          return;
-        }
         if (sh.selection) {
           sh.selection = null;
           this.render();
@@ -1640,6 +1752,7 @@ class BloodcellsEngine {
         }
         return;
       }
+      if (this.isInteractiveChromeFocused()) return;
 
       const pos = parseKey(sh.activeCell);
       if (!pos) return;
@@ -1727,6 +1840,10 @@ class BloodcellsEngine {
     if (cmd.startsWith("renderer:")) {
       const next = cmd.slice(9);
       this.setRendererMode(next);
+      return;
+    }
+    if (cmd.startsWith("peer-name:")) {
+      this.collab?.setDisplayName(cmd.slice(10));
       return;
     }
     if (cmd.startsWith("format:")) {
@@ -1837,10 +1954,11 @@ class BloodcellsEngine {
       }
       case "add-sheet": {
         const name = `Sheet${this.sheets.length + 1}`;
-        this.sheets.push(createEmptySheet(name));
+        const ns = createEmptySheet(name);
+        this.sheets.push(ns);
         this.activeSheetIdx = this.sheets.length - 1;
         this.mode = "import";
-        this.commitOp(OP_TYPES.ADD_SHEET, { name });
+        this.commitOp(OP_TYPES.ADD_SHEET, { name, sheetId: ns.id });
         this.render();
         this.syncToBlood();
         break;
@@ -1855,12 +1973,20 @@ class BloodcellsEngine {
         this.clearSelectedCells();
         break;
       case "fmt-currency":
-        this.forEachSelectedCell(sh, (k) => sh.formats.set(k, { type: "currency", decimals: 2 }));
+        this.forEachSelectedCell(sh, (k) => {
+          const fmt = { type: "currency", decimals: 2 };
+          sh.formats.set(k, fmt);
+          this.commitOp(OP_TYPES.SET_FORMAT, { cell: k, format: fmt });
+        });
         this.render();
         this.syncToBlood();
         break;
       case "fmt-percent":
-        this.forEachSelectedCell(sh, (k) => sh.formats.set(k, { type: "percent", decimals: 1, signed: true }));
+        this.forEachSelectedCell(sh, (k) => {
+          const fmt = { type: "percent", decimals: 1, signed: true };
+          sh.formats.set(k, fmt);
+          this.commitOp(OP_TYPES.SET_FORMAT, { cell: k, format: fmt });
+        });
         this.render();
         this.syncToBlood();
         break;
@@ -1869,7 +1995,9 @@ class BloodcellsEngine {
         const nextDec = f.decimals === 2 ? 0 : 2;
         this.forEachSelectedCell(sh, (k) => {
           const curF = sh.formats.get(k) || { type: "number", decimals: 0 };
-          sh.formats.set(k, { ...curF, decimals: nextDec });
+          const fmt = { ...curF, decimals: nextDec };
+          sh.formats.set(k, fmt);
+          this.commitOp(OP_TYPES.SET_FORMAT, { cell: k, format: fmt });
         });
         this.render();
         this.syncToBlood();
@@ -1881,7 +2009,9 @@ class BloodcellsEngine {
         const align = act.slice(6);
         this.forEachSelectedCell(sh, (k) => {
           const cur = sh.styles.get(k) || {};
-          sh.styles.set(k, { ...cur, align });
+          const nextStyle = { ...cur, align };
+          sh.styles.set(k, nextStyle);
+          this.commitOp(OP_TYPES.SET_STYLE, { cell: k, style: nextStyle });
         });
         this.render();
         this.syncToBlood();
@@ -1930,9 +2060,34 @@ class BloodcellsEngine {
         this.showToast(`Copied ${bounds.label}`);
         break;
       }
+      case "share-opened": {
+        this.syncToBlood();
+        break;
+      }
+      case "start-room": {
+        this.collab.startNewRoom().then((link) => {
+          navigator.clipboard?.writeText(link).catch(() => {});
+          this.showToast("Live E2EE room started — link copied");
+          this.syncToBlood();
+        }).catch(() => this.showToast("Could not start live room"));
+        break;
+      }
       case "copy-share": {
-        navigator.clipboard?.writeText(window.location.href).catch(() => {});
-        this.showToast("Workbook link copied");
+        const link = this.collab.getShareLink();
+        navigator.clipboard?.writeText(link).catch(() => {});
+        this.showToast(this.collab.roomId ? "Room link copied" : "Workbook link copied");
+        break;
+      }
+      case "copy-snapshot": {
+        this.collab.encodeSnapshotLink().then((link) => {
+          navigator.clipboard?.writeText(link).catch(() => {});
+          this.showToast("Zero-server snapshot link copied");
+        }).catch(() => this.showToast("Snapshot too large or failed"));
+        break;
+      }
+      case "leave-room": {
+        this.collab.leaveRoom();
+        this.showToast("Left live room");
         break;
       }
       case "open-help":
@@ -1979,12 +2134,19 @@ class BloodcellsEngine {
         return asc ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
       });
     }
-    this.pushUndo();
+    const deltas = [];
+    const batchEntries = [];
     rows.forEach((row, i) => {
       const rn = i + 2;
       for (let c = 0; c < COLS; c++) {
         const k = keyOf(c, rn);
         const [v, f, st] = row.entries[c];
+        const before = sh.cells.has(k) ? sh.cells.get(k) : null;
+        const after = v !== undefined ? v : null;
+        if (before !== after) {
+          deltas.push({ cell: k, before, after });
+          batchEntries.push([k, after ?? ""]);
+        }
         if (v !== undefined) sh.cells.set(k, v);
         else sh.cells.delete(k);
         if (f) sh.formats.set(k, f);
@@ -1993,6 +2155,10 @@ class BloodcellsEngine {
         else sh.styles.delete(k);
       }
     });
+    if (deltas.length) {
+      this.recordDeltaUndo(sh, deltas);
+      this.commitOp(OP_TYPES.SORT_ROWS, { colIdx, asc, entries: batchEntries });
+    }
     this.markFullDirty(sh);
     this.recalc(sh);
     this.render();
@@ -2025,7 +2191,9 @@ class BloodcellsEngine {
   pushUndo() {
     const sh = this.sheet;
     this.undoStack.push({
+      kind: "snapshot",
       sheetIdx: this.activeSheetIdx,
+      sheetId: sh.id,
       cells: new Map(sh.cells),
       fillPreview: sh.fillPreview ? { ...sh.fillPreview } : null,
       revertedBackup: sh.revertedBackup ? new Map(sh.revertedBackup) : null,
@@ -2034,42 +2202,92 @@ class BloodcellsEngine {
     this.redoStack.length = 0;
   }
 
-  undo() {
-    const snap = this.undoStack.pop();
-    if (!snap) return;
-    const sh = this.sheets[snap.sheetIdx];
-    this.redoStack.push({
-      sheetIdx: snap.sheetIdx,
-      cells: new Map(sh.cells),
+  recordDeltaUndo(sh, deltas) {
+    if (!deltas || !deltas.length) return;
+    this.undoStack.push({
+      kind: "delta",
+      sheetIdx: this.sheets.indexOf(sh),
+      sheetId: sh.id,
+      deltas,
       fillPreview: sh.fillPreview ? { ...sh.fillPreview } : null,
-      revertedBackup: sh.revertedBackup ? new Map(sh.revertedBackup) : null,
     });
-    sh.cells = snap.cells;
-    sh.fillPreview = snap.fillPreview;
-    sh.revertedBackup = snap.revertedBackup;
-    this.markFullDirty(sh);
+    if (this.undoStack.length > 80) this.undoStack.shift();
+    this.redoStack.length = 0;
+  }
+
+  _applyUndoEntry(entry, direction) {
+    const sh = this.sheets.find((s) => s.id === entry.sheetId) || this.sheets[entry.sheetIdx];
+    if (!sh) return;
+    if (entry.kind === "delta") {
+      const batch = [];
+      for (const d of entry.deltas) {
+        const targetVal = direction === "undo" ? d.before : d.after;
+        if (targetVal === null || targetVal === undefined || targetVal === "") {
+          sh.cells.delete(d.cell);
+          batch.push([d.cell, ""]);
+        } else {
+          sh.cells.set(d.cell, String(targetVal));
+          batch.push([d.cell, String(targetVal)]);
+        }
+        this.markDirty(sh, d.cell);
+      }
+      // Emit forward LWW ops so peers converge without reverting other users' cells.
+      if (batch.length === 1) {
+        this.commitOp(OP_TYPES.SET_CELL, { cell: batch[0][0], value: batch[0][1] });
+      } else if (batch.length > 1) {
+        this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries: batch });
+      }
+    } else {
+      sh.cells = entry.cells;
+      sh.fillPreview = entry.fillPreview;
+      sh.revertedBackup = entry.revertedBackup;
+      this.markFullDirty(sh);
+    }
     this.recalc(sh);
     this.render();
     this.syncToBlood();
   }
 
+  undo() {
+    const entry = this.undoStack.pop();
+    if (!entry) return;
+    const sh = this.sheets.find((s) => s.id === entry.sheetId) || this.sheets[entry.sheetIdx];
+    if (!sh) return;
+    if (entry.kind === "delta") {
+      this.redoStack.push(entry);
+      this._applyUndoEntry(entry, "undo");
+    } else {
+      this.redoStack.push({
+        kind: "snapshot",
+        sheetIdx: entry.sheetIdx,
+        sheetId: sh.id,
+        cells: new Map(sh.cells),
+        fillPreview: sh.fillPreview ? { ...sh.fillPreview } : null,
+        revertedBackup: sh.revertedBackup ? new Map(sh.revertedBackup) : null,
+      });
+      this._applyUndoEntry(entry, "undo");
+    }
+  }
+
   redo() {
-    const snap = this.redoStack.pop();
-    if (!snap) return;
-    const sh = this.sheets[snap.sheetIdx];
-    this.undoStack.push({
-      sheetIdx: snap.sheetIdx,
-      cells: new Map(sh.cells),
-      fillPreview: sh.fillPreview ? { ...sh.fillPreview } : null,
-      revertedBackup: sh.revertedBackup ? new Map(sh.revertedBackup) : null,
-    });
-    sh.cells = snap.cells;
-    sh.fillPreview = snap.fillPreview;
-    sh.revertedBackup = snap.revertedBackup;
-    this.markFullDirty(sh);
-    this.recalc(sh);
-    this.render();
-    this.syncToBlood();
+    const entry = this.redoStack.pop();
+    if (!entry) return;
+    const sh = this.sheets.find((s) => s.id === entry.sheetId) || this.sheets[entry.sheetIdx];
+    if (!sh) return;
+    if (entry.kind === "delta") {
+      this.undoStack.push(entry);
+      this._applyUndoEntry(entry, "redo");
+    } else {
+      this.undoStack.push({
+        kind: "snapshot",
+        sheetIdx: entry.sheetIdx,
+        sheetId: sh.id,
+        cells: new Map(sh.cells),
+        fillPreview: sh.fillPreview ? { ...sh.fillPreview } : null,
+        revertedBackup: sh.revertedBackup ? new Map(sh.revertedBackup) : null,
+      });
+      this._applyUndoEntry(entry, "redo");
+    }
   }
 
   getRawCell(sh, k) {
@@ -2105,7 +2323,10 @@ class BloodcellsEngine {
     if (!res.applied) return false;
     this._applyingRemote = true;
     try {
-      const sh = this.sheets.find((s) => s.name === op.sheetName) || this.sheet;
+      const sh =
+        (op.sheetId && this.sheets.find((s) => s.id === op.sheetId)) ||
+        this.sheets.find((s) => s.name === op.sheetName) ||
+        this.sheet;
       const p = op.payload || {};
       switch (op.type) {
         case OP_TYPES.SET_CELL:
@@ -2116,6 +2337,7 @@ class BloodcellsEngine {
           this.recalc(sh);
           break;
         case OP_TYPES.SET_CELLS_BATCH:
+        case OP_TYPES.SORT_ROWS:
           sh.showImportCard = false;
           for (const [k, v] of p.entries || []) {
             if (v === "" || v === null || v === undefined) sh.cells.delete(k);
@@ -2132,19 +2354,44 @@ class BloodcellsEngine {
           if (p.style) sh.styles.set(p.cell, { ...p.style });
           break;
         case OP_TYPES.ADD_SHEET:
-          if (p.name && !this.sheets.some((s) => s.name === p.name)) {
-            this.sheets.push(createEmptySheet(p.name));
+          if (p.name && !this.sheets.some((s) => s.name === p.name || (p.sheetId && s.id === p.sheetId))) {
+            const ns = createEmptySheet(p.name);
+            if (p.sheetId) {
+              ns.id = p.sheetId;
+              if (p.sheetId >= _nextSheetId) _nextSheetId = p.sheetId + 1;
+            }
+            this.sheets.push(ns);
           }
           break;
+        case OP_TYPES.DUPLICATE_SHEET: {
+          if (p.name && !this.sheets.some((s) => s.name === p.name)) {
+            const src = this.sheets.find((s) => (p.srcId && s.id === p.srcId) || s.name === p.srcName);
+            if (src) this.duplicateSheet(this.sheets.indexOf(src), { record: false, forcedName: p.name, forcedId: p.sheetId });
+          }
+          break;
+        }
+        case OP_TYPES.MOVE_SHEET: {
+          const target = this.sheets.find((s) => (p.sheetId && s.id === p.sheetId) || s.name === p.name);
+          if (target && typeof p.toIdx === "number") {
+            const fromIdx = this.sheets.indexOf(target);
+            const toIdx = Math.max(0, Math.min(this.sheets.length - 1, p.toIdx));
+            if (fromIdx !== toIdx) {
+              const [mv] = this.sheets.splice(fromIdx, 1);
+              this.sheets.splice(toIdx, 0, mv);
+              if (this.activeSheetIdx === fromIdx) this.activeSheetIdx = toIdx;
+            }
+          }
+          break;
+        }
         case OP_TYPES.RENAME_SHEET:
-          if (p.oldName && p.newName) {
-            const target = this.sheets.find((s) => s.name === p.oldName);
+          if (p.newName) {
+            const target = this.sheets.find((s) => (p.sheetId && s.id === p.sheetId) || s.name === p.oldName);
             if (target) target.name = p.newName;
           }
           break;
         case OP_TYPES.DELETE_SHEET:
-          if (p.name && this.sheets.length > 1) {
-            const idx = this.sheets.findIndex((s) => s.name === p.name);
+          if (this.sheets.length > 1) {
+            const idx = this.sheets.findIndex((s) => (p.sheetId && s.id === p.sheetId) || s.name === p.name);
             if (idx >= 0) this.deleteSheet(idx, { record: false });
           }
           break;
@@ -2169,12 +2416,13 @@ class BloodcellsEngine {
 
   exportSnapshot() {
     return {
-      version: 1,
+      version: 2,
       docName: this.docName,
       activeSheetIdx: this.activeSheetIdx,
       clock: this.syncLog.clock,
       lww: this.syncLog.getVersionMap(),
       sheets: this.sheets.map((s) => ({
+        id: s.id,
         name: s.name,
         rowCount: s.rowCount,
         totalRow: s.totalRow,
@@ -2193,6 +2441,10 @@ class BloodcellsEngine {
     this.docName = snap.docName || this.docName;
     this.sheets = snap.sheets.map((raw) => {
       const sh = createEmptySheet(raw.name || "Sheet1");
+      if (raw.id) {
+        sh.id = raw.id;
+        if (raw.id >= _nextSheetId) _nextSheetId = raw.id + 1;
+      }
       sh.rowCount = raw.rowCount || MIN_VISIBLE_ROWS;
       sh.totalRow = raw.totalRow ?? -1;
       sh.activeCell = raw.activeCell || "A1";
@@ -2213,7 +2465,11 @@ class BloodcellsEngine {
 
   setCellValue(k, val) {
     const sh = this.sheet;
-    this.pushUndo();
+    const before = sh.cells.has(k) ? sh.cells.get(k) : null;
+    const after = val === "" ? null : val;
+    if (before !== after) {
+      this.recordDeltaUndo(sh, [{ cell: k, before, after }]);
+    }
     sh.showImportCard = false;
     if (val === "") sh.cells.delete(k);
     else sh.cells.set(k, val);
@@ -2227,17 +2483,28 @@ class BloodcellsEngine {
   revertCell(k) {
     const sh = this.sheet;
     const prev = sh.revertedBackup?.get(k);
-    this.pushUndo();
-    if (prev !== undefined) sh.cells.set(k, prev);
-    else sh.cells.delete(k);
-    this.markDirty(sh, k);
+    const deltas = [];
+    const batch = [];
+    const applyOne = (key, val) => {
+      const before = sh.cells.has(key) ? sh.cells.get(key) : null;
+      const after = val === undefined || val === null || val === "" ? null : val;
+      if (before !== after) {
+        deltas.push({ cell: key, before, after });
+        batch.push([key, after ?? ""]);
+      }
+      if (after === null) sh.cells.delete(key);
+      else sh.cells.set(key, after);
+      this.markDirty(sh, key);
+    };
+    applyOne(k, prev);
     if (k === "E3" && sh.revertedBackup?.has("E4")) {
-      sh.cells.set("E4", sh.revertedBackup.get("E4"));
-      sh.cells.set("I3", "Volume tier");
-      sh.cells.set("I4", "Annual prepay");
-      this.markDirty(sh, "E4");
-      this.markDirty(sh, "I3");
-      this.markDirty(sh, "I4");
+      applyOne("E4", sh.revertedBackup.get("E4"));
+      applyOne("I3", "Volume tier");
+      applyOne("I4", "Annual prepay");
+    }
+    if (deltas.length) {
+      this.recordDeltaUndo(sh, deltas);
+      this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries: batch });
     }
     sh.fillPreview = null;
     this.recalc(sh);
@@ -2248,14 +2515,22 @@ class BloodcellsEngine {
 
   replaceWithJs(k) {
     const sh = this.sheet;
-    this.pushUndo();
-    sh.cells.set(k, 'range("E2:E11").reduce((a, b) => a + b, 0)');
-    sh.formats.set(k, { type: "currency", decimals: 2 });
+    const jsExpr = 'range("E2:E11").reduce((a, b) => a + b, 0)';
+    const deltas = [{ cell: k, before: sh.cells.get(k) ?? null, after: jsExpr }];
+    const batch = [[k, jsExpr]];
+    sh.cells.set(k, jsExpr);
+    const fmt = { type: "currency", decimals: 2 };
+    sh.formats.set(k, fmt);
     this.markDirty(sh, k);
+    this.commitOp(OP_TYPES.SET_FORMAT, { cell: k, format: fmt });
     if (k === "F8") {
+      deltas.push({ cell: "I8", before: sh.cells.get("I8") ?? null, after: "Converted to JS reduce" });
       sh.cells.set("I8", "Converted to JS reduce");
       this.markDirty(sh, "I8");
+      batch.push(["I8", "Converted to JS reduce"]);
     }
+    this.recordDeltaUndo(sh, deltas);
+    this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries: batch });
     this.recalc(sh);
     this.render();
     this.syncToBlood();
@@ -2567,14 +2842,17 @@ class BloodcellsEngine {
       this.setCellValue(sh.activeCell, "");
       return;
     }
-    this.pushUndo();
     sh.showImportCard = false;
     const entries = [];
+    const deltas = [];
     this.forEachSelectedCell(sh, (k) => {
+      const before = sh.cells.has(k) ? sh.cells.get(k) : null;
+      if (before !== null) deltas.push({ cell: k, before, after: null });
       sh.cells.delete(k);
       this.markDirty(sh, k);
       entries.push([k, ""]);
     });
+    if (deltas.length) this.recordDeltaUndo(sh, deltas);
     this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries });
     this.recalc(sh);
     this.render();
@@ -2587,19 +2865,22 @@ class BloodcellsEngine {
       const rows = parseDelimited(txt);
       const start = parseKey(this.sheet.activeCell);
       if (!start) return;
-      this.pushUndo();
       this.sheet.showImportCard = false;
       const entries = [];
+      const deltas = [];
       rows.forEach((cols, ri) => {
         cols.forEach((val, ci) => {
           if (ci < COLS) {
             const dk = keyOf(start.col + ci, start.row + ri);
+            const before = this.sheet.cells.has(dk) ? this.sheet.cells.get(dk) : null;
+            if (before !== val) deltas.push({ cell: dk, before, after: val });
             this.sheet.cells.set(dk, val);
             this.markDirty(this.sheet, dk);
             entries.push([dk, val]);
           }
         });
       });
+      if (deltas.length) this.recordDeltaUndo(this.sheet, deltas);
       this.sheet.rowCount = Math.max(this.sheet.rowCount, start.row + rows.length);
       this.commitOp(OP_TYPES.SET_CELLS_BATCH, { entries, rowCount: this.sheet.rowCount });
       this.recalc(this.sheet);
@@ -2620,10 +2901,15 @@ class BloodcellsEngine {
     this.showToast(`Cut ${bounds.label}`);
   }
 
-  closeContextMenu() {
+  closeContextMenu(restoreFocus = false) {
     if (this.ctxMenuEl) {
+      const hadFocus = this.ctxMenuEl.contains(document.activeElement);
       this.ctxMenuEl.remove();
       this.ctxMenuEl = null;
+      if ((restoreFocus || hadFocus) && this._ctxReturnFocus && document.contains(this._ctxReturnFocus)) {
+        try { this._ctxReturnFocus.focus({ preventScroll: true }); } catch {}
+      }
+      this._ctxReturnFocus = null;
     }
   }
 
@@ -2721,9 +3007,11 @@ class BloodcellsEngine {
   }
 
   mountContextMenu(items, clientX, clientY, opts = {}) {
+    this._ctxReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : this.canvasEl;
     const menu = document.createElement("div");
     menu.className = `bc-ctx-menu${opts.className ? ` ${opts.className}` : ""}`;
     menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", opts.label || "Cell actions");
     menu.style.left = `${clientX}px`;
     menu.style.top = `${clientY}px`;
     menu.addEventListener("contextmenu", (ev) => ev.preventDefault());
@@ -2732,6 +3020,7 @@ class BloodcellsEngine {
       if (item.sep) {
         const sep = document.createElement("div");
         sep.className = "bc-ctx-sep";
+        sep.setAttribute("role", "separator");
         menu.appendChild(sep);
         continue;
       }
@@ -2741,13 +3030,13 @@ class BloodcellsEngine {
       btn.setAttribute("role", "menuitem");
       btn.dataset.ctxAction = item.id;
       if (item.disabled) btn.disabled = true;
-      const icoHtml = item.icon ? `<span class="bc-ctx-ico">${item.icon}</span>` : "";
-      const tailHtml = item.checked ? '<span class="bc-ctx-check">✓</span>' : item.kbd ? `<span class="bc-ctx-kbd">${item.kbd}</span>` : "";
+      const icoHtml = item.icon ? `<span class="bc-ctx-ico" aria-hidden="true">${item.icon}</span>` : "";
+      const tailHtml = item.checked ? '<span class="bc-ctx-check" aria-hidden="true">✓</span>' : item.kbd ? `<span class="bc-ctx-kbd" aria-hidden="true">${item.kbd}</span>` : "";
       btn.innerHTML = `${icoHtml}<span class="bc-ctx-label">${item.label}</span>${tailHtml}`;
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         if (item.disabled) return;
-        this.closeContextMenu();
+        this.closeContextMenu(false);
         item.run();
       });
       menu.appendChild(btn);
@@ -2763,6 +3052,10 @@ class BloodcellsEngine {
     menu.style.left = `${x}px`;
     menu.style.top = `${y}px`;
     this.ctxMenuEl = menu;
+    const firstEnabled = menu.querySelector(".bc-ctx-item:not([disabled])");
+    if (firstEnabled instanceof HTMLElement) {
+      try { firstEnabled.focus({ preventScroll: true }); } catch {}
+    }
   }
 
   openSheetContextMenu(idx, tabEl, clientX, clientY) {
@@ -2779,7 +3072,7 @@ class BloodcellsEngine {
       { id: "sheet-move-right", label: "Move right", disabled: idx >= this.sheets.length - 1, run: () => this.moveSheet(idx, 1) },
       { id: "sheet-move-left", label: "Move left", disabled: idx <= 0, run: () => this.moveSheet(idx, -1) },
     ];
-    this.mountContextMenu(items, clientX, clientY, { className: "is-sheet", aboveRect: rect });
+    this.mountContextMenu(items, clientX, clientY, { className: "is-sheet", aboveRect: rect, label: `Sheet ${sh.name} actions` });
   }
 
   closeTabRename() {
@@ -2847,14 +3140,16 @@ class BloodcellsEngine {
     inp.select();
   }
 
-  duplicateSheet(idx) {
+  duplicateSheet(idx, { record = true, forcedName = "", forcedId = 0 } = {}) {
     const src = this.sheets[idx];
     if (!src) return;
     const base = `Copy of ${src.name}`;
-    let name = base;
+    let name = forcedName || base;
     let n = 2;
-    while (this.sheets.some((s) => s.name === name)) {
-      name = `${base} ${n++}`;
+    if (!forcedName) {
+      while (this.sheets.some((s) => s.name === name)) {
+        name = `${base} ${n++}`;
+      }
     }
     const clone = {
       ...src,
@@ -2870,12 +3165,19 @@ class BloodcellsEngine {
       errors: new Map(Array.from(src.errors.entries()).map(([k, v]) => [k, { ...v }])),
       ...createSheetRuntimeFields(),
     };
+    if (forcedId) {
+      clone.id = forcedId;
+      if (forcedId >= _nextSheetId) _nextSheetId = forcedId + 1;
+    }
     const insertAt = idx + 1;
     this.sheets.splice(insertAt, 0, clone);
     for (const st of [this.undoStack, this.redoStack]) {
       for (const snap of st) {
         if (snap.sheetIdx >= insertAt) snap.sheetIdx++;
       }
+    }
+    if (record) {
+      this.commitOp(OP_TYPES.DUPLICATE_SHEET, { srcId: src.id, srcName: src.name, name: clone.name, sheetId: clone.id });
     }
     this.activeSheetIdx = insertAt;
     this.editingCell = null;
@@ -2901,7 +3203,7 @@ class BloodcellsEngine {
     remap(this.redoStack);
     if (this.activeSheetIdx >= this.sheets.length) this.activeSheetIdx = this.sheets.length - 1;
     else if (this.activeSheetIdx > idx) this.activeSheetIdx--;
-    if (record) this.commitOp(OP_TYPES.DELETE_SHEET, { name: removed.name });
+    if (record) this.commitOp(OP_TYPES.DELETE_SHEET, { name: removed.name, sheetId: removed.id });
     this.editingCell = null;
     this.recalc(this.sheet);
     this.render();
@@ -2924,6 +3226,7 @@ class BloodcellsEngine {
     for (const st of [this.undoStack, this.redoStack]) {
       for (const snap of st) snap.sheetIdx = remapIdx(snap.sheetIdx);
     }
+    this.commitOp(OP_TYPES.MOVE_SHEET, { sheetId: moved.id, name: moved.name, toIdx: target });
     this.syncToBlood();
   }
 
@@ -2956,6 +3259,9 @@ class BloodcellsEngine {
     const sh = this.sheet;
     if (document.activeElement && this.isTextInputFocused()) {
       document.activeElement.blur();
+    }
+    if (this.renderMode !== "dom" && this.canvasEl) {
+      try { this.canvasEl.focus({ preventScroll: true }); } catch {}
     }
     const wasEditing = this.editingCell !== null;
     this.editingCell = null;
@@ -3080,6 +3386,7 @@ class BloodcellsEngine {
     this.editingCell = null;
     this.render();
     this.syncToBlood();
+    this.collab?.sendPresence();
   }
 
   startInlineEdit(k, seedChar) {
@@ -3087,6 +3394,7 @@ class BloodcellsEngine {
     this.sheet.activeCell = k;
     this.sheet.selection = null;
     this.render();
+    this.collab?.sendPresence();
     const inp = this.renderMode === "dom"
       ? this.contentEl?.querySelector(".bc-cell-editor")
       : this.canvasEditorEl;
@@ -3683,13 +3991,62 @@ class BloodcellsEngine {
     }, 2600);
   }
 
+  computeA11yStatus(sh) {
+    if (sh.showImportCard) {
+      return { announce: `${sh.name}, empty sheet, drop a CSV or TSV file`, alert: "" };
+    }
+    const bounds = this.getSelectionBounds(sh);
+    let announce = "";
+    if (bounds.isRange) {
+      const cellsCount = (bounds.r1 - bounds.r0 + 1) * (bounds.c1 - bounds.c0 + 1);
+      announce = `${sh.name}, selected ${bounds.label}, ${cellsCount} cells`;
+    } else {
+      const k = sh.activeCell;
+      const disp = this.getDisplayText(sh, k);
+      const raw = this.getRawCell(sh, k);
+      const err = sh.errors.get(k);
+      const parts = [sh.name, k, disp || "empty"];
+      if (isFormula(raw)) parts.push("formula");
+      if (err) parts.push(`error ${err.code}`);
+      announce = parts.join(", ");
+    }
+
+    let alert = "";
+    const actErr = sh.errors.get(sh.activeCell);
+    if (actErr) {
+      alert = `Error in ${sh.activeCell}: ${actErr.code}${actErr.message ? `. ${actErr.message}` : ""}`;
+    } else if (sh.errors.size > 0) {
+      let firstKey = sh.errors.keys().next().value;
+      for (const [ek, ev] of sh.errors.entries()) {
+        if (ev?.type === "cycle") {
+          firstKey = ek;
+          break;
+        }
+      }
+      const firstErr = sh.errors.get(firstKey);
+      alert = `${sh.errors.size} error${sh.errors.size === 1 ? "" : "s"} in ${sh.name}, ${firstKey} ${firstErr?.code || ""}`.trim();
+    }
+    return { announce, alert };
+  }
+
   syncToBlood() {
     const syncEl = document.getElementById("bc-sync-input");
     if (!syncEl) return;
     const sh = this.sheet;
     const m = this.computeRowMetrics(sh);
+    const a11y = this.computeA11yStatus(sh);
     const st = sh.styles.get(sh.activeCell) || {};
     const raw = this.getRawCell(sh, sh.activeCell);
+    const colUi = this.collab ? this.collab.getUiSummary() : {
+      status: "local",
+      roomId: "",
+      peerCount: "0",
+      peerAvatars: "",
+      peerList: "",
+      peerTabs: "",
+      displayName: "",
+      shareLink: "",
+    };
     const fields = [
       this.docName,
       m.rowLabel,
@@ -3710,9 +4067,20 @@ class BloodcellsEngine {
       this.mode,
       this.toast,
       this.renderMode,
+      a11y.announce,
+      a11y.alert,
+      colUi.status,
+      colUi.roomId,
+      colUi.peerCount,
+      colUi.peerAvatars,
+      colUi.peerList,
+      colUi.peerTabs,
+      colUi.displayName,
+      colUi.shareLink,
     ];
     syncEl.value = fields.join("\x1f");
     syncEl.dispatchEvent(new Event("input", { bubbles: true }));
+    this.collab?.sendPresence();
   }
 }
 

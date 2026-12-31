@@ -132,11 +132,14 @@ export function decodeOpsBinary(u8) {
   return ops;
 }
 
-function lwwKeyFor(sheetName, type, payload) {
-  if (type === OP_TYPES.SET_CELL && payload?.cell) return `cell:${sheetName}:${payload.cell}`;
-  if (type === OP_TYPES.SET_FORMAT && payload?.cell) return `fmt:${sheetName}:${payload.cell}`;
-  if (type === OP_TYPES.SET_STYLE && payload?.cell) return `sty:${sheetName}:${payload.cell}`;
-  if (type === OP_TYPES.RENAME_SHEET) return `sheet-name:${payload?.sheetId ?? sheetName}`;
+function lwwKeyFor(sheetId, sheetName, type, payload) {
+  const scope = sheetId ? String(sheetId) : String(sheetName || "");
+  if (type === OP_TYPES.SET_CELL && payload?.cell) return `cell:${scope}:${payload.cell}`;
+  if (type === OP_TYPES.SET_FORMAT && payload?.cell) return `fmt:${scope}:${payload.cell}`;
+  if (type === OP_TYPES.SET_STYLE && payload?.cell) return `sty:${scope}:${payload.cell}`;
+  if (type === OP_TYPES.RENAME_SHEET) return `sheet-name:${payload?.sheetId ?? scope}`;
+  if (type === OP_TYPES.DELETE_SHEET) return `sheet-alive:${payload?.sheetId ?? scope}`;
+  if (type === OP_TYPES.MOVE_SHEET) return `sheet-order`;
   return "";
 }
 
@@ -166,7 +169,7 @@ export function createSyncLog({ clientId = generateClientId(), maxOps = 10000 } 
     recordLocal(sheetId, sheetName, type, payload) {
       clock += 1;
       seq += 1;
-      const key = lwwKeyFor(sheetName, type, payload);
+      const key = lwwKeyFor(sheetId ?? 0, sheetName, type, payload);
       const op = {
         seq,
         clock,
@@ -188,7 +191,7 @@ export function createSyncLog({ clientId = generateClientId(), maxOps = 10000 } 
       if (!op || !op.type) return { applied: false, op };
       const incomingClock = Number(op.clock) || 0;
       const incomingClient = String(op.clientId || "");
-      const key = op.lwwKey || lwwKeyFor(op.sheetName, op.type, op.payload);
+      const key = op.lwwKey || lwwKeyFor(op.sheetId ?? 0, op.sheetName, op.type, op.payload);
       if (key) {
         const prev = lww.get(key);
         if (prev && compareVersions({ clock: incomingClock, clientId: incomingClient }, prev) <= 0) {

@@ -1,4 +1,5 @@
-/// Pure Blood v4 web kernel: non-generic ViewCore, Part, Wire, SSR HTML, and BWOP v4 patches.
+/// Pure Blood v4 web kernel (anomalyco/blood-web @ ed3ea2a, Blood 0.0.28):
+/// non-generic ViewCore, App, Wire, SSR HTML, and BWOP v4 patches.
 Package {
     name: "web"
     src: "."

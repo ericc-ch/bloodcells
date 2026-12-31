@@ -2,29 +2,15 @@
 /// active subscriptions). Contains zero `fn` pointers so `InstanceTable` stays `std.Storable`.
 namespace web
 
-pub struct LocalSlot {
+priv struct LocalSlot {
     pub id: u64
     pub schema: u64
     pub bytes: Vec<u8>
     pub seen: bool
 }
 
-pub struct LoadSlot {
-    pub key: str
-    pub url: str
-    pub schema: u64
-    pub has_value: bool
-    pub json: str
-    pub error: Option<FetchErr>
-    pub loading: bool
-    pub seeded: bool
-    pub fresh: bool
-    pub requested_url: str
-    pub force_refresh: bool
-    pub seen: bool
-}
-
-pub struct SpringSlot {
+@derive(Copy)
+priv struct SpringSlot {
     pub id: u64
     pub val: motion.Value
     pub spring: motion.Spring
@@ -32,12 +18,13 @@ pub struct SpringSlot {
     pub lane: Lane
     pub delay_s: f32
     pub is_presence: bool
+    pub moving_neg: bool = false
     pub initialized: bool
     pub dirty: bool
     pub seen: bool
 }
 
-pub struct PresenceItem {
+priv struct PresenceItem {
     pub key: str
     pub schema: u64
     pub bytes: Vec<u8>
@@ -45,14 +32,14 @@ pub struct PresenceItem {
     pub order: u64
 }
 
-pub struct PresenceList {
+priv struct PresenceList {
     pub id: u64
     pub items: Vec<PresenceItem>
     pub seen: bool
 }
 
 @derive(Copy, Eq, Show)
-pub struct AimReq {
+priv struct AimReq {
     pub spring_id: u64
     pub target_key: u64
     pub container_key: u64
@@ -60,26 +47,34 @@ pub struct AimReq {
 }
 
 @derive(Eq, Show)
-pub struct SseDecl {
+priv struct SseDecl {
     pub key: str
     pub url: str
     pub events: Vec<str>
 }
 
 @derive(Eq, Show)
-pub struct TimerDecl {
+priv struct TimerDecl {
     pub key: str
     pub ms: u32
+    pub repeat: bool = false
 }
 
 @derive(Eq, Show)
-pub struct ShortcutDecl {
+priv struct ShortcutDecl {
     pub id: str
     pub key: str
     pub flags: u8
 }
 
-pub struct HostCmd {
+@derive(Eq, Show)
+priv struct HostSubDecl {
+    pub kind: u8
+    pub key: str
+    pub spec: Vec<u8>
+}
+
+priv struct HostCmd {
     pub kind: u8 // 1=fetch, 2=abort, 3=focus, 4=navigate
     pub key: str
     pub method: str
@@ -87,22 +82,28 @@ pub struct HostCmd {
     pub content_type: str
     pub body: Vec<u8>
     pub headers: Vec<(str, str)> = []
+    pub timeout_ms: u32 = 0u32
     pub id: u64
     pub flag: bool
 }
 
 /// Persistent per-island state owned by the runtime (no `fn` pointers, `std.Storable`).
-pub struct Store {
+priv struct Store {
     pub locals: Vec<LocalSlot>
-    pub loads: Vec<LoadSlot>
+    pub next_req: u64
+    pub in_flight: Vec<u64>
     pub springs: Vec<SpringSlot>
-    pub spring_idx: U64Map
+    pub spring_idx: web.internal.U64Map
     pub dirty_ids: Vec<u64>
     pub active_sse: Vec<SseDecl>
     pub active_timers: Vec<TimerDecl>
     pub active_shortcuts: Vec<ShortcutDecl>
+    pub active_host_subs: Vec<HostSubDecl>
     pub active_route: bool
+    pub active_visible: bool
+    pub active_online: bool
     pub presences: Vec<PresenceList>
+    pub cells_box: u64
     pub hydrated: bool
     pub reduced_motion: bool
     pub reset_notes: Vec<str>
@@ -111,15 +112,20 @@ pub struct Store {
 pub fn Store.new() -> Store {
     Store {
         locals: [],
-        loads: [],
+        next_req: 1u64,
+        in_flight: [],
         springs: [],
-        spring_idx: U64Map.new(),
+        spring_idx: web.internal.U64Map.new(),
         dirty_ids: [],
         active_sse: [],
         active_timers: [],
         active_shortcuts: [],
+        active_host_subs: [],
         active_route: false,
+        active_visible: false,
+        active_online: false,
         presences: [],
+        cells_box: 0u64,
         hydrated: false,
         reduced_motion: false,
         reset_notes: [],
@@ -180,7 +186,6 @@ pub fn Store.num_is_dirty(s: Store, n: Num) -> bool {
 
 pub fn Store.begin_render(mut s: Store) {
     for i in 0..s.locals.len() { s.locals[i].seen = false }
-    for i in 0..s.loads.len() { s.loads[i].seen = false }
     for i in 0..s.springs.len() { s.springs[i].seen = false }
     for i in 0..s.presences.len() { s.presences[i].seen = false }
 }
@@ -188,7 +193,6 @@ pub fn Store.begin_render(mut s: Store) {
 /// Compacts unseen slots in place without reallocating when all slots remain live.
 pub fn Store.sweep(mut s: Store) {
     s.locals.retain({ item => item.seen })
-    s.loads.retain({ item => item.seen })
     s.presences.retain({ item => item.seen })
 
     let any_dead = for i in 0..s.springs.len() {
@@ -225,73 +229,20 @@ pub fn Store.set_local_bytes(mut s: Store, id: u64, schema: u64, move bytes: Vec
     s.locals.push(LocalSlot { id, schema, bytes: move bytes, seen: true })
 }
 
-pub fn Store.mark_refresh(mut s: Store, key: str) {
-    for i in 0..s.loads.len() {
-        if s.loads[i].key == key {
-            s.loads[i].force_refresh = true
-            s.loads[i].loading = true
-            return
-        }
-    }
+pub fn Store.track_fetch(mut s: Store, id: u64) {
+    if !s.in_flight.contains(id) { s.in_flight.push(id) }
 }
 
-pub fn Store.touch_load(mut s: Store, key: str, url: str, schema: u64, seeded: bool, fresh: bool, is_ssr: bool) -> u64 {
-    for i in 0..s.loads.len() {
-        if s.loads[i].key == key {
-            s.loads[i].seen = true
-            if s.loads[i].schema != schema {
-                s.loads[i].schema = schema
-                s.loads[i].has_value = false
-                s.loads[i].json = ""
-                s.loads[i].error = .None
-                s.loads[i].requested_url = ""
-            }
-            if s.loads[i].url != url {
-                s.loads[i].url = url.clone()
-                if !is_ssr {
-                    s.loads[i].loading = true
-                }
-            }
-            s.loads[i].fresh = fresh
-            return i
-        }
-    }
-    let idx = s.loads.len()
-    let req_url = if seeded { url.clone() } else { "" }
-    s.loads.push(LoadSlot {
-        key: key.clone(),
-        url: url.clone(),
-        schema,
-        has_value: false,
-        json: "",
-        error: .None,
-        loading: !seeded && !is_ssr,
-        seeded,
-        fresh,
-        requested_url: req_url,
-        force_refresh: false,
-        seen: true,
-    })
-    idx
+pub fn Store.finish_fetch(mut s: Store, id: u64) {
+    s.in_flight.retain({ x => x != id })
 }
 
-pub fn Store.finish_load(mut s: Store, key: str, ok: bool, status: u16, body: str) -> bool {
-    for i in 0..s.loads.len() {
-        if s.loads[i].key == key {
-            s.loads[i].loading = false
-            if ok && status >= 200u16 && status < 300u16 {
-                s.loads[i].has_value = true
-                s.loads[i].json = body.clone()
-                s.loads[i].error = .None
-            } else if ok {
-                s.loads[i].error = .Some(.Status(status, body.clone()))
-            } else {
-                s.loads[i].error = .Some(.Offline)
-            }
-            return true
-        }
-    }
-    false
+/// Optional flags and initial delay for `Store.touch_spring`.
+@derive(Copy, Eq, Show)
+pub struct SpringTouchOptions {
+    pub is_follow: bool = false
+    pub delay_s: f32 = 0.0
+    pub is_presence: bool = false
 }
 
 pub fn Store.touch_spring(
@@ -301,10 +252,11 @@ pub fn Store.touch_spring(
     sp: motion.Spring,
     lane: Lane,
     from: Option<f32>,
-    is_follow: bool,
-    delay_s: f32 = 0.0,
-    is_presence: bool = false,
+    o: SpringTouchOptions = SpringTouchOptions {},
 ) {
+    let is_follow = o.is_follow
+    let delay_s = o.delay_s
+    let is_presence = o.is_presence
     let snap = s.reduced_motion && (lane is .Geometry)
     if s.spring_idx.lookup(id) is .Some(i) {
         s.springs[i].seen = true
@@ -318,8 +270,10 @@ pub fn Store.touch_spring(
             if snap {
                 s.springs[i].val = motion.rest(to)
                 s.springs[i].delay_s = 0.0
+                s.springs[i].moving_neg = false
                 if !was_init || prev_x != to { s.mark_spring_dirty(i) }
             } else if s.springs[i].val.to != to {
+                s.springs[i].moving_neg = to < prev_x
                 motion.retarget(mut s.springs[i].val, to)
                 s.springs[i].delay_s = 0.0
                 if !was_init { s.mark_spring_dirty(i) }
@@ -352,6 +306,7 @@ pub fn Store.touch_spring(
         lane,
         delay_s: d,
         is_presence,
+        moving_neg: !is_follow && !snap && to < start,
         initialized: init,
         dirty: init,
         seen: true,

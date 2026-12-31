@@ -1,13 +1,13 @@
 # Bloodcells
 
-A strictly client-side sparse spreadsheet with JavaScript formulas, built with **zero React** using **Blood (`v0.0.26`)** + **`blood-web` v4** compiled to a single zero-import WebAssembly module (`public/bloodcells.wasm`, `359 KB`), paired with a Google Sheets-style HTML5 `<canvas>` grid (plus Blood `BWC2` Canvas2D and keyed DOM modes), a sync-ready `BCS1` operation log, and an opaque-origin sandboxed JS formula worker.
+A sparse, multiplayer-capable spreadsheet with JavaScript formulas, built with **zero React** using **Blood (`v0.0.28`)** + **`blood-web` v4 (`ed3ea2a`)** compiled to a single zero-import WebAssembly module (`public/bloodcells.wasm`, `418 KB`), paired with a Google Sheets-style HTML5 `<canvas>` grid (plus Blood `BWC2` Canvas2D and keyed DOM modes), screen-reader accessibility (`blood-web` ARIA + `<canvas>` live announcer), a sync-ready `BCS1` operation log, end-to-end encrypted WebSocket multiplayer + `#s=bcz1_` URL snapshots (`bc_sync`), and an opaque-origin sandboxed JS formula worker.
 
-No backend server, database, auth, or API keys are used — all data and computation stay in the browser.
+Works completely offline locally, or pairs with the included blind E2EE WebSocket relay (`server.ts`, ready to deploy to Fly.io via Alchemy) where encryption keys stay in the URL `#hash` and never leave the browser.
 
 ## Architecture
 
-- **Unified Blood `0.0.26` WASM module (`bloodcells/bloodcells.blood` + `bloodcells/calc.blood` → `public/bloodcells.wasm`):**
-  - Single zero-import `wasm32-unknown-unknown` binary (`359 KB` uncompressed, `--opt z --lto full`) exporting both `bw_call` (UI, menus, overlays, and `BWC2` binary canvas renderer) and `bc_calc` (native calculation, CSV, and sort engine).
+- **Unified Blood `0.0.28` WASM module (`bloodcells/bloodcells.blood` + `calc.blood` + `sync.blood` → `public/bloodcells.wasm`):**
+  - Single zero-import `wasm32-unknown-unknown` binary (`418 KB` uncompressed, `--opt z --lto full`, using `web.host.dispatch_prod` + `blood-boot-prod.min.js`) exporting `bw_call` (UI, menus, overlays, ARIA/live regions, `Subs.shortcut`, and `BWC2` binary canvas renderer), `bc_calc` (native calculation, CSV, and sort engine), and `bc_sync` (SHA-256 room capability auth, `BCER`/`BCR2` framing, `BCZ1` raw DEFLATE, and `#s=bcz1_` snapshots).
   - **Three selectable grid renderers** (switchable live under **View → Grid**):
     1. **Canvas 2D (`"canvas"`, default):** Google Sheets-style DPR-scaled `<canvas>` grid (`#bc-grid-canvas`) with sticky row/column headers, zero DOM row/cell nodes (`111` total DOM nodes even at 500,000 rows), binary-truncated text using `Plus Jakarta Sans` + `JetBrains Mono`, and positioned DOM overlays for `.bc-cell-editor`, `.bc-fill-knob`, `.bc-popover`, and `.bc-import-card`.
     2. **Blood `BWC2` Canvas (`"blood-bwc2"`):** `blood-web` v4 `web.Canvas2d` emits a real `BWC2` v1 binary command stream (~`24.1 KB` per viewport frame at 50k rows) directly from Blood WASM, replayed onto `#bc-grid-canvas` with zero DOM row/cell nodes (`110` total DOM nodes).
@@ -78,16 +78,35 @@ On real GPU-accelerated displays Canvas2D paints significantly faster than softw
 
 ## Scripts
 
-- `npm run dev` — start Vite dev server (port 3000)
-- `npm run build` — production build
-- `npm run build:blood` — recompile `bloodcells/` (`bw_call` + `bc_calc`) to `public/bloodcells.wasm` (requires `blood` + `clang`/`wasm-ld`)
+- `npm run dev` — start Express + Vite dev server and blind E2EE WebSocket relay (port 3000)
+- `npm run start` — run production server directly on Node 22 (`NODE_ENV=production node server.ts`)
+- `npm run build` — production Vite build (`dist/`)
+- `npm run build:blood` — recompile `bloodcells/` (`bw_call` + `bc_calc` + `bc_sync`) to `public/bloodcells.wasm` (requires `blood` + `clang`/`wasm-ld`)
+- `npm run plan` — preview Fly.io infrastructure changes via Alchemy (`alchemy plan --stage prod`)
+- `npm run deploy` — build and deploy to Fly.io via Alchemy (`alchemy deploy --stage prod`)
+- `npm run destroy` — tear down Fly.io resources via Alchemy (`alchemy destroy --stage prod`)
 - `npm run test:e2e` — run real headless Chromium E2E & stress test suite (`e2e/bloodcells.e2e.mjs`) against `http://127.0.0.1:3000/`
 - `npm run bench:calc` — run isolated calc engine benchmarks vs Typed-Array JS, HyperFormula 4.0.0, and IronCalc 0.10.0
 - `npm run bench:render` — run real-Chromium 50k-row renderer benchmark across `canvas`, `blood-bwc2`, and `dom`
 
+## Deploying to Fly.io (Alchemy)
+
+Bloodcells deploys to [Fly.io](https://fly.io) using [Alchemy v2](https://alchemy.run) (`alchemy.run.ts`) and a multi-stage `Dockerfile` (stage 1 compiles `public/bloodcells.wasm` with Blood `v0.0.28`, stage 2 builds `dist/` and prunes devDependencies, stage 3 runs `server.ts` as a non-root user on Node 22).
+
+1. Authenticate with Fly.io (either `npx alchemy profile edit --profile default --add Fly` or export `FLY_API_TOKEN` from `fly tokens create org`).
+2. Optionally customize `.env` / environment variables (`FLY_APP_NAME`, `FLY_REGION`, `FLY_REMOTE_BUILD=true` if you don't have local Docker).
+3. Plan and deploy:
+
+```bash
+FLY_API_TOKEN=... npm run plan
+FLY_API_TOKEN=... npm run deploy
+```
+
+By default this provisions a single Fly Machine (`shared-cpu-1x`, 256 MB, `autostop: "suspend"`, `minMachinesRunning: 0`) with free shared IPv4 + IPv6, TLS/HTTPS + WebSocket support on ports 80/443, and `/api/health` checks. Keeping `count: 1` ensures all peers in the same E2EE room (`/ws/room/:roomId`) connect to the same in-memory blind relay.
+
 ## E2E & Stress Tests
 
-All **19/19 tests** in `e2e/bloodcells.e2e.mjs` drive the live app in headless Chromium (`playwright-core`) — zero unit tests:
+All **22/22 tests** in `e2e/bloodcells.e2e.mjs` drive the live app in headless Chromium (`playwright-core`) — zero unit tests:
 
 1. Zero-React WASM boot on default `<canvas>` grid (0 DOM row/cell nodes), Q4_Metrics DAG (`blood-wasm`), and live dependency highlighting
 2. Formula bar commit, inline double-click edit on canvas, keyboard navigation, and undo/redo
@@ -108,5 +127,6 @@ All **19/19 tests** in `e2e/bloodcells.e2e.mjs` drive the live app in headless C
 17. **Blood `blood-web` v4 keyed DOM renderer mode** (switches via View menu, verifies `__bh` handles on `#bc-scroller`, `.bc-row`, `.bc-cell`, `.bc-fill-knob`, `.bc-popover`, and `.bc-import-card`, plus preserved scroll identity across edits)
 18. **Sync-ready op log (`BCS1`):** `commitOp` → `subscribeOps` → binary `encodeOpsBinary` / `decodeOpsBinary` round-trip → Lamport LWW stale rejection & newer win → snapshot export/import convergence
 19. **All 3 grid renderer modes:** switches cleanly between `canvas` (default), `blood-bwc2` (non-empty `BWC2` binary frames), and `dom` (keyed DOM rows/cells) with zero console or page errors
+20. **Accessibility (a11y):** `blood-web` ARIA roles/states (`menubar`, `toolbar`, `tablist`, `aria-pressed`, `aria-expanded`, `aria-selected`, `aria-invalid`, `alertdialog`), polite & assertive `aria-live` regions mounted outside modal `inert` workspace, focusable `<canvas role="grid">` with `aria-activedescendant` fallback cell, `Escape` dismissal for menus and Share modal via `blood-web` `v.on_shortcut`, keyboard-navigable context menus with focus restoration, and full DOM `grid`/`columnheader`/`rowheader`/`gridcell` roles
 
 See [`BLOOD_NOTES.md`](./BLOOD_NOTES.md) for audited upstream `anomalyco/blood` and `anomalyco/blood-web` bugs and limitations worth filing on GitHub.

@@ -3,11 +3,11 @@
 /// `Tree` arenas that are cleared and reused across commits.
 namespace web
 
-pub const NO_NODE: u32 = 0xffff_ffffu32
-pub const MEMO_RETAINED: u32 = 0xffff_ffffu32
+priv const NO_NODE: u32 = 0xffff_ffffu32
+priv const MEMO_RETAINED: u32 = 0xffff_ffffu32
 
 @derive(Copy, Eq, Show)
-pub enum NodeKind {
+priv enum NodeKind {
     Elem
     Text
     RawHtml
@@ -15,7 +15,7 @@ pub enum NodeKind {
 }
 
 @derive(Copy, Eq, Show)
-pub struct StrSpan {
+priv struct StrSpan {
     pub off: u32
     pub len: u32
 }
@@ -23,32 +23,32 @@ pub struct StrSpan {
 pub fn StrSpan.empty() -> StrSpan { StrSpan { off: 0u32, len: 0u32 } }
 
 @derive(Copy, Eq, Show)
-pub struct AttrRec {
+priv struct AttrRec {
     pub name: StrSpan
     pub val: StrSpan
 }
 
 @derive(Copy, Eq, Show)
-pub struct BoolPropRec {
+priv struct BoolPropRec {
     pub name: StrSpan
     pub val: bool
 }
 
 @derive(Copy, Eq, Show)
-pub struct HandlerSpec {
+priv struct HandlerSpec {
     pub ev_code: u8
     pub flags: u8
     pub id: u64
 }
 
 @derive(Eq, Show)
-pub struct BindSpec {
+priv struct BindSpec {
     pub prop: Prop
     pub num: Num
 }
 
 /// Cold side-table entry allocated only for nodes with controlled props or spring bindings.
-pub struct NodeExtra {
+priv struct NodeExtra {
     pub str_props: Vec<AttrRec>
     pub bool_props: Vec<BoolPropRec>
     pub bindings: Vec<BindSpec>
@@ -59,7 +59,7 @@ pub fn NodeExtra.new() -> NodeExtra {
 }
 
 @derive(Copy, Eq, Show)
-pub struct Node {
+priv struct Node {
     pub key_id: u64
     pub text: StrSpan
     pub dom_id: u32
@@ -76,7 +76,7 @@ pub struct Node {
     pub bindings_dirty: bool
 }
 
-pub fn Node.make(kind: NodeKind, text: StrSpan, key_id: u64, attr_off: u32, handler_off: u32) -> Node {
+pub fn Node.new(kind: NodeKind, text: StrSpan, key_id: u64, attr_off: u32, handler_off: u32) -> Node {
     Node {
         key_id,
         text,
@@ -95,7 +95,7 @@ pub fn Node.make(kind: NodeKind, text: StrSpan, key_id: u64, attr_off: u32, hand
     }
 }
 
-pub struct Tree {
+priv struct Tree {
     pub nodes: Vec<Node>
     pub strs: std.bytes.Bytes
     pub attrs: Vec<AttrRec>
@@ -171,7 +171,7 @@ pub fn Tree.span_eq_str(t: Tree, sp: StrSpan, s: str) -> bool {
     true
 }
 
-pub fn tree_span_eq(a: Tree, sa: StrSpan, b: Tree, sb: StrSpan) -> bool {
+priv fn tree_span_eq(a: Tree, sa: StrSpan, b: Tree, sb: StrSpan) -> bool {
     if sa.len != sb.len { return false }
     let n = sa.len.to_u64()
     if n == 0u64 { return true }
