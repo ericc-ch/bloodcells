@@ -41,7 +41,7 @@ bun run test:live                                                      # opens a
 ## How it is protected
 
 - **The fly.dev address answers 403.** The server only accepts requests for the public address, apart from `/api/health`, which Fly checks by IP address. Somebody who sends that name to Fly's IP address directly still gets in. They then skip Cloudflare's cache and can evade the limit below, nothing more.
-- **Rooms** need the right key: the server checks a proof of it before it connects anybody. It allows 64 connections per visitor address, 64 people per room and 512 rooms.
+- **Rooms** need the right key: the server checks a proof of it before it connects anybody. It allows 64 connections per visitor address, 64 people per room and 512 rooms. Whoever has more than 16 MB waiting for them is disconnected, so that one stuck connection cannot fill the memory. Somebody with many stuck connections at once still can; the machine then restarts, and the browsers reconnect and merge.
 - **Formulas are JavaScript** and can arrive in a link from somebody else. They run in a sandboxed frame without network access, storage or access to the page, and are stopped after 350 ms.
 
 `ericc.ch` is shared with other projects. This one only adds four DNS records. It has no rulesets, because a zone has one ruleset per phase and other projects own those.

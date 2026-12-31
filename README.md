@@ -13,7 +13,7 @@ nix develop          # Blood 0.0.28, wasm-ld, bun, Node and Chromium
 bun install
 bun run build        # Blood to src/bloodcells.wasm, then the page to dist/
 bun run start        # http://127.0.0.1:3000
-bun run test         # 28 tests in a real browser, with a server of their own
+bun run test         # 29 tests in a real browser, with a server of their own
 ```
 
 Without Nix you need Blood 0.0.28, `clang` 16 or newer, `wasm-ld`, bun and Node 24.
@@ -120,5 +120,6 @@ The 28 tests in `e2e/bloodcells.e2e.mjs` drive the built app in Chromium. There 
 26. **Phone layout**
 27. **The canvas follows the window size**
 28. **Formulas that read text cells**, and pasting blank cells and quoted text
+29. **The server disconnects whoever stops reading**, so that they cannot fill its memory, and nobody else in the room
 
 See [`BLOOD_NOTES.md`](./BLOOD_NOTES.md) for what Blood and blood-web lack, with links to the issues, and [`docs/blood-limits.md`](./docs/blood-limits.md) for how far Blood itself can go.

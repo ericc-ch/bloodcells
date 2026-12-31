@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1864,6 +1865,54 @@ async function main() {
         );
       } finally {
         await context.close();
+      }
+    });
+
+    await runCase("29. The relay disconnects whoever stops reading, and nobody else", async () => {
+      const cap = crypto.randomBytes(32).toString("hex");
+      const roomId = crypto
+        .createHash("sha256")
+        .update(`bloodcells-room-id-v1:${cap}`)
+        .digest()
+        .subarray(0, 16)
+        .toString("base64url");
+      const join = async () => {
+        const ws = new WebSocket(`${BASE_URL.replace(/^http/, "ws")}ws/room/${roomId}`);
+        const client = { ws, peers: 0, frames: 0, closed: false };
+        ws.on("message", (data, isBinary) => {
+          if (isBinary) client.frames += 1;
+          else client.peers = JSON.parse(data.toString()).peers ?? client.peers;
+        });
+        ws.on("close", () => (client.closed = true));
+        await new Promise((resolve, reject) => ws.once("open", resolve).once("error", reject));
+        ws.send(JSON.stringify({ type: "auth", cap }));
+        return client;
+      };
+      const waitFor = async (what, check) => {
+        for (let i = 0; i < 100; i++) {
+          if (check()) return;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        throw new Error(`Timed out: ${what}`);
+      };
+      const clients = [await join(), await join(), await join()];
+      const [sender, reader, stuck] = clients;
+      try {
+        await waitFor("three people in the room", () => clients.every((c) => c.peers === 3));
+        stuck.ws.pause();
+        const frame = Buffer.alloc(4 * 1024 * 1024);
+        frame.write("BCER");
+        frame[12] = 1; // sync
+        // One at a time, so that the reader always keeps up. 48 MB is well over the limit plus what the
+        // operating system holds for the connection.
+        for (let sent = 1; sent <= 12; sent++) {
+          sender.ws.send(frame);
+          await waitFor(`frame ${sent}`, () => reader.frames === sent);
+        }
+        await waitFor("the stuck person is gone", () => sender.peers === 2 && reader.peers === 2);
+        assert.equal(sender.closed || reader.closed, false);
+      } finally {
+        for (const c of clients) c.ws.terminate();
       }
     });
   } finally {

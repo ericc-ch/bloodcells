@@ -19,6 +19,8 @@ const BCER_KIND_SIGNAL = 2;
 const BCER_KIND_CURSOR = 3;
 const CURSOR_DROP_TX_BYTES = 65_536;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
+// What may wait in memory for one person: four workbooks of the largest size.
+const MAX_BACKLOG_BYTES = 4 * MAX_FRAME_BYTES;
 const MAX_AUTH_BYTES = 256;
 const AUTH_TIMEOUT_MS = 10_000;
 const IDLE_TIMEOUT_MS = 120_000;
@@ -143,6 +145,12 @@ function relayBinaryFrame(sender: AuthedPeer, buf: Buffer, kind: number) {
     // Match Bleed's backpressure rule: drop ephemeral cursor frames before stalling sync ops.
     if (kind === BCER_KIND_CURSOR && peer.ws.bufferedAmount > CURSOR_DROP_TX_BYTES) {
       cursorsDropped += 1;
+      continue;
+    }
+    // Somebody who does not read what they get would fill the memory. The app reconnects and merges, so a
+    // person with a slow connection loses nothing.
+    if (peer.ws.bufferedAmount > MAX_BACKLOG_BYTES) {
+      peer.ws.terminate();
       continue;
     }
     try {
